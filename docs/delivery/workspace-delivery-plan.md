@@ -190,11 +190,11 @@ Built and tested on scratch copies of a Claude Code and a Codex workspace (insta
 - `deploy/manifest.json`, `deploy/Install-Workspace.ps1`, `deploy/Check-Delivery.ps1`, `deploy/templates/` (READMEs, `Check-WebMcp.ps1`, `Smoke-Test-WebProxy.ps1`), `deploy/snippets/`.
 - Registration writes relative paths only: `web-proxy/.local/config.json` and `PYTHONPATH=web-mcp`. Codex resolves them from the session directory, like the existing `db-mcp` entry. No absolute path goes into any configuration file.
 - The delivery ledger `web-mcp/DELIVERY.json` holds the version, the catalog hash, and the file hashes. A locally edited managed file is left alone and reported as drift until `-Force`.
-- The four router blocks of section 5 are delivered as one marked block `router` (heading "Interactive site work (on request)") plus a README block. The one-line pointers in the eight workflow skills are still open and belong to the pilot.
+- The four router blocks of section 5 are delivered as one marked block `router` (heading "Interactive site work (on request)") plus a README block. The one-line pointers in the eight workflow skills are delivered by `-ApplyDocs` (`workflow-pointer.md`).
 - The base skill has rule 13, `references/offering.md`, and checks 13 and 14.
 
 
-## 12. Pilot on `claude-acwl` (branch `feature/web-toolkit-pilot`, not committed)
+## 12. Pilot and rollout
 
 Installed with `-Client claude -ApplyDocs`: 47 managed files, the `.mcp.json` entry (a 13-line diff), `.gitignore`, the router block in `CLAUDE.md`, the README block, eight workflow-skill pointers, and the `acumatica-site-operator` subagent. `Check-Delivery.ps1` passes and a second install changes nothing.
 
@@ -205,3 +205,10 @@ Findings:
 - **Backend not started.** `Smoke-Test-WebProxy.ps1` fails with "backend check failed" while the backend is down, which is the expected state. Nothing started it.
 
 Still to do by the user in the pilot workspace: start `web-proxy/Start.ps1`, restart Claude Code, approve the server, and run behavior checks 13 and 14 (the agent offers and does not start).
+
+Outcome (toolkit 0.5.1): the same release is installed in `claude-acwl` and `codex-acwl` and pushed to `main` of both. Further findings from the live request on a support-request stand:
+
+- **Config provisioning.** The first install lacked `web-proxy/.local/config.json`, so the facade answered `invalid_config`. The installer now creates the config and a token, and the facade names a missing file explicitly.
+- **Call-level login.** A support request supplies a login for a test stand, but `sign_in_demo` accepted only a configured profile. It now accepts `username` and `password`. Verified on the stand from the request (tenant `Live`): `signed_in`, with no password in the result or the evidence.
+- **Agent guidance.** An explicit request for live work is already a yes. `results.md` names the single user action for `backend_unavailable`, and the skill says to wait for `base_url` after `open_site` before signing in.
+- **Open.** Phase 5 (handover): release notes. The update procedure is already in the README block of each workspace. The behavior checks 13 and 14 have not yet been run in a fresh agent session on each client.

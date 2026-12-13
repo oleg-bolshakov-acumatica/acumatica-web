@@ -39,6 +39,10 @@ To reuse a regular Chrome tab, opt in with `discover_standard_chrome: true` or a
 3. Merge the entry in `examples/codex.config.toml` into the target Codex project's `.codex/config.toml`. Merge the server object in `examples/claude.mcp.json` into the target Claude Code project's `.mcp.json`. Replace the placeholder Python, checkout, and config paths. Approve the project server through the relevant client when prompted.
 4. Start the backend independently. Check discovery in the agent, then invoke `list_sites`. Call `open_site` with the Acumatica login URL and use the returned `tab_id` for `get_site_info`. Set `refresh` to true to refresh the version cache.
 
+## Delivery to engineering workspaces
+
+`deploy/Install-Workspace.ps1 -Workspace <path> -Client claude|codex [-Update] [-ApplyDocs] [-WhatIf] [-Force]` installs a vendored copy into a workspace as `web-mcp/` (facade), `web-proxy/` (backend, `Start.ps1`), and the base skill. It registers the server with relative paths, creates `web-proxy/.local/config.json` and a token, and keeps a ledger with file hashes in `web-mcp/DELIVERY.json`. A locally edited managed file is reported as drift and kept unless `-Force` is set. `-ApplyDocs` adds the router, README, and workflow-skill blocks. `deploy/Check-Delivery.ps1 -Workspace <path>` verifies the result without starting Chrome or the backend. Nothing in the delivery starts the backend or Chrome. The full procedure is in [the delivery plan](docs/delivery/workspace-delivery-plan.md).
+
 ## Checks
 
 ```powershell
