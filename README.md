@@ -1,0 +1,77 @@
+# Acumatica Site MCP
+
+Acumatica Site MCP connects local Codex and Claude Code sessions to Chrome on Windows. The backend owns Chrome, tab state, version caching, and Modern UI actions. The stdio facade exposes the same tool definitions to both clients.
+
+## Local setup
+
+Use Python 3.11+ and installed Chrome. To start the backend in its own elevated window, right-click `Start-Backend.ps1` in File Explorer and choose **Run with PowerShell**. Approve the Windows elevation prompt if it appears. The launcher creates the default local configuration and token on first use and retains existing files. The window stays open and closing it stops the backend.
+
+For manual setup, run the following from the project root in PowerShell.
+
+```powershell
+New-Item -ItemType Directory -Force .local
+Copy-Item examples/backend.config.json .local/config.json
+python -c "from pathlib import Path; import secrets; Path('.local/backend.token').open('x', encoding='ascii').write(secrets.token_urlsafe(32))"
+```
+
+Give the backend and facade accounts read access to the settings and token. Limit other accounts' access using Windows file permissions. Paths in the JSON file are resolved relative to that file. Keep the token and local configuration with the deployment. Set `chrome_executable` if Chrome lives outside the usual install directories. The example uses its own `.local/chrome` profile for managed launch.
+
+Start the backend from an interactive terminal under the selected account.
+
+```powershell
+python -m acumatica_proxy --config .local/config.json
+```
+
+Call `open_site` to launch or reuse visible Chrome with the dedicated managed profile. The backend uses the profile's local CDP port and shares the browser connection across agent sessions. Keep that Chrome profile to reuse its Acumatica session while it remains valid. Acumatica can still request sign-in, SSO, or MFA. [Chrome remote debugging](https://developer.chrome.com/blog/remote-debugging-port)
+
+On a cold launch, the backend disables Chrome's offers to save passwords and the Autofill features for addresses and payment cards in the dedicated managed profile. Set `allow_chrome_save_prompts` to `true` to manage these settings in Chrome. The first page or control in a cold session can take longer. For a provisional site or screen result, keep its tab ID and check the same target as it loads. See [cold loads and readiness](skills/acumatica-site/references/operations.md#cold-loads-and-readiness).
+
+Pass the current Acumatica address to `open_site(url)`. The optional `site_base_urls` list supplies discovery hints for recognizing tabs whose URLs do not expose a standard Acumatica route. An empty list keeps standard route detection available. The list neither opens those sites at startup nor limits which URL the tool can accept. Training profiles bind their credentials to the configured site separately.
+
+To reuse a regular Chrome tab, opt in with `discover_standard_chrome: true` or add its data directory to `chrome_data_dirs`. Enable remote debugging in `chrome://inspect/#remote-debugging`, call `list_sites`, and allow the new connection in Chrome. After a denied, timed-out, or cancelled attempt, call `list_sites` with `retry_chrome: true` when you are ready to respond to the browser. An existing approved connection is reused. Set `discover_standard_chrome: false` and leave `chrome_data_dirs` empty to use only the managed profile. [Connecting to a running Chrome](https://developer.chrome.com/blog/chrome-devtools-mcp-debug-your-browser-session)
+
+## Copy to a consuming workspace
+
+1. Copy `acumatica_contract/`, `acumatica_mcp/`, and `acumatica_proxy/`, including the JavaScript files under `acumatica_proxy/dom/`, into a directory of your choice. Include `Start-Backend.ps1` and `examples/` to use the Windows launcher. Include `scripts/` to use the smoke checks.
+2. Set up the backend config and token in the intended environment. Set the same port and token path in the facade's config. The facade uses the local transport settings. Chrome paths and site base URLs are backend settings.
+3. Merge the entry in `examples/codex.config.toml` into the target Codex project's `.codex/config.toml`. Merge the server object in `examples/claude.mcp.json` into the target Claude Code project's `.mcp.json`. Replace the placeholder Python, checkout, and config paths. Approve the project server through the relevant client when prompted.
+4. Start the backend independently. Check discovery in the agent, then invoke `list_sites`. Call `open_site` with the Acumatica login URL and use the returned `tab_id` for `get_site_info`. Set `refresh` to true to refresh the version cache.
+
+## Checks
+
+```powershell
+python -m unittest discover
+python -m scripts.check_mcp backend --config .local/config.json
+python -m scripts.check_mcp facade --config .local/config.json
+python -m scripts.check_mcp facade --config .local/config.json --invoke
+```
+
+Facade discovery works before backend setup. The invocation check requires a running backend and reports Chrome connection states separately from the recognized sites. If the backend is unreachable, check its interactive terminal, the configured port, and workspace loopback access. Verify the token when either process reports an authentication error. When a tab reference becomes stale, call `list_sites` again. A timeout after opening a tab can have an unknown outcome. Check the inventory before retrying.
+
+An application build obtained from About carries `source: "about"`. An unavailable database version has a null value and an explicit reason.
+
+Use `get_site_info(source="about")` to check the build shown by the site. `get_operation_status` reads visible LongRun and processing results and accepts a previous `observation_id` as `after` for a short `wait_ms`. Use `read_trace` from the form that initiated the operation and choose another `request_index` when the results identify a more relevant request.
+
+Proxy requests appear in the `Start-Backend.ps1` window by default. Set `request_log` to `debug` for timings and result sizes or `off` for a quiet console. The log shows request IDs, tool names, outcomes, and durations.
+
+## Training sign-in and Modern UI
+
+Configure `training_profiles` in the backend settings when the agent needs to sign in. Each profile has a `base_url`, `username`, and local `password_file`. Set `tenant` in the profile or pass it explicitly to `sign_in_demo`. A tenant fixed by the profile governs whether a supplied tenant is accepted. Single-tenant forms can omit the selector. Set `default_training_profile` to the intended profile. The password files are read by the backend account.
+
+Once signed in, call `open_screen` and `inspect_screen`. Use the returned field and grid references for lookup, filtering, and edits. Use `new_record` for a new card and `open_lookup` to see its rendered selector keys. Call `select_lookup` with an exact key to use the rendered row or the selector's Search box. For a grid, use `filter_grid` for quick search or a column condition, then verify the exact business key in the resulting rows. Call `save_record` with the current record reference when the changes are ready to persist. Set `refresh=true` on `open_screen` to reload the current screen and verify the persisted result. Configure `record_keys` for additional forms using their visible technical field names. Projects and Invoices and Memos have built-in keys.
+
+Use `inspect_screen` with `target={"kind":"fields","name":"CustomerID"}` for a targeted field read, or request `tabs`, `grids`, or `actions`. A focused field result includes the detected `editor_kind`. Use `select_tab` with the expected ScreenID and a technical `tab_name` or exact caption. Supply the returned tab bar container when multiple bars have a matching caption.
+
+Use `find_screen` for menu discovery. Menu aliases can lead to a different navigation ScreenID. Read the resulting form with `open_screen` when navigation is requested. Use `invoke_action` for supported commands and `set_grid_cell` for a text, numeric, or date cell on an exact rendered business row.
+
+Use `get_screen_help` from the form being investigated. It opens contextual Help and returns a short excerpt and section titles when the inline view is available. Pass an exact `topic` to read or open that section. When Help opens a separate documentation page, the tool returns a verified link. Use `close=true` to dismiss inline Help.
+
+The project walkthrough creates one PM301000 record from a template and verifies it after refresh. Run it against the intended QA instance and supply `--tenant` when applicable. [Modern UI source notes and walkthrough](docs/implementation/modern-ui.md) · [Verification evidence](docs/implementation/development-evidence.md)
+
+Set `include_metrics` in the backend config to collect CDP call counts, stage-specific backend waits, and result sizes. The load, lookup, and Save metrics identify where the backend waited for observable UI evidence. Use `python -m scripts.benchmark --tab-id <tab-id>` for the warm read path and add `--grid <technical-name>` for the 50-row sample.
+
+## Next development phase
+
+The [evolution strategy](docs/strategy/README.md) defines the next MCP capabilities, the accompanying Acumatica interaction skills, and the order for validating them on the demo site and in both consuming clients.
+
+The [Acumatica Site skill](skills/acumatica-site/SKILL.md) is maintained in this checkout. Copy its folder and references to the consuming workspace's skill location when deploying it.

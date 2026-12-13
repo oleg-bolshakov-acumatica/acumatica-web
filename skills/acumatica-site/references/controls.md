@@ -1,0 +1,23 @@
+# Standard controls and fallbacks
+
+Use the scope that owns the action or value. A field can share a caption with a grid column. A form toolbar can share a command caption with a grid toolbar. Prefer the owning view, tab bar, grid, or dialog and an exact technical name. A fallback succeeds when it verifies the same target and postcondition as the standard path.
+
+| Task | Standard path | General path |
+| --- | --- | --- |
+| Find or open a screen | Call `find_screen` for discovery and `open_screen` when the user asks to open a known ScreenID. Use the returned candidate ID to distinguish an exact result from a menu alias. | Use the visible shell's Menu Items search or workspace path. Verify the destination after selecting the unique result. |
+| Open a screen tab or section | Call `select_tab` with the expected ScreenID and technical `tab_name`. The tool can use the owning tab bar's overflow. | List candidates with `inspect_screen` and `target.kind = "tabs"`. Use the reported container and a unique exact caption. On a customized accessible tab list, resolve the visible tab by role within its owner and verify its selected state. |
+| Find a menu item or command | Use `invoke_action` for approved commands, or a dedicated operation such as `new_record` or `save_record`. Supply the current record reference when available, and the intended grid when using a grid action. | Inspect `target.kind = "actions"` or the visible toolbar or menu. Expand the owning More menu if applicable, then verify the exact action and scope. |
+| Read or set a field | Inspect `target.kind = "fields"` by technical name. Use `editor_kind` to choose between a scalar edit, boolean, direct choice, or lookup. Pass an exact visible option label for a supported choice editor. | Inspect the active form or section. Locate the rendered editor by label and role. Use the accepted mask or format, or choose from rendered options, then confirm the value and dependent changes. |
+| Select a lookup record | Use `select_lookup` with a known exact key. Use `open_lookup` to enumerate available keys. | Search in the active selector dialog or filter a column in its grid, then select the unique exact row. Verify the committed field value. |
+| Read, filter, or edit a grid | Target the owning grid and use `read_grid`, `filter_grid`, or `open_record`. Use `set_grid_cell` with an exact rendered business row key and a technical column for a supported edit. | Use the visible search box, column filter, or paging controls in the owning grid. Confirm the business key before using a row link or inline editor. Re-read the same row after an edit. |
+| Respond to a dialog | Use a supported workflow for a known expected dialog. | Inspect the active dialog and its exact message and choices. Respond within that dialog only when the intended choice is established. |
+| Check a result | Use compact status or record tools available in the catalog. | Inspect the status banner, validation, processing dialog, or result record directly within the original context. Read [operation follow-up](operations.md) when the outcome needs interpretation. |
+
+For general paths beyond the current MCP catalog, use the authorized interactive Chrome surface if available. If it cannot verify the same target, report the exact missing evidence. Preserve the agent's current session and business context across fallback steps.
+
+## Search in selectors and grids
+
+1. Use a known complete business key first. If the task gives a name, description, or partial key, use it to narrow results and read the complete key from the matched row. Resolve duplicates with another visible field relevant to the task.
+2. In a selector, use the Search box in that dialog. When a broad search returns several matches or the box is absent, use the relevant selector grid's column filter if visible. Wait for the search results or explicit empty state, select the exact row, then verify the committed field and any relevant dependent values. A newly opened selector can take time to populate. Keep the dialog open while checking it.
+3. In a grid or Generic Inquiry, use `filter_grid` with `operator="contains"` and no column for quick search. Use the exact technical column name and `operator="equals"` for a known key when the grid supports that condition. Inspect active filters first, and verify the new filter and resulting rows. Change only filters relevant to the task.
+4. If the standard search fails, scope visible search, column conditions, paging, or scrolling to the same dialog or grid. Check the reported coverage before concluding that a record is absent. Use the exact key from a verified row for `open_record` or `set_grid_cell`.

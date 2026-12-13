@@ -1,0 +1,304 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <title>Acumatica fixture</title>
+    <style>
+        body { font: 16px system-ui; margin: 20px; }
+        qp-screen, qp-field, qp-grid, qp-fieldset, qp-filter-box, qp-panel, qp-tabbar, qp-long-run { display: block; margin: 8px; }
+        button, input { margin: 4px; padding: 5px; }
+        td, th { text-align: left; padding: 8px; }
+        [role=dialog] { border: 1px solid; padding: 16px; }
+    </style>
+</head>
+<body data-screen-id="PM301000" data-tenant="Demo" data-company="Sandbox" data-branch="HQ">
+    <qp-screen id="app"></qp-screen>
+    <script>
+        const app = document.getElementById("app");
+        const store = () => JSON.parse(localStorage.getItem("modern-project-fixture") || "{}");
+        let current;
+        const escapeHTML = value => String(value ?? "").replaceAll("&", "&amp;").replaceAll('"', "&quot;")
+            .replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+        const safe = (name) => escapeHTML(current[name]);
+        const screen = () => {
+            const params = new URL(location.href).searchParams;
+            const screenId = params.get("ScreenId") || "PM301000";
+            document.body.dataset.screenId = screenId;
+            if (params.get("FixtureTenant") === "B") document.body.dataset.tenant = "Tenant Beta";
+            if (params.has("FixtureFeature")) {
+                renderFeature();
+                return;
+            }
+            if (params.has("FixtureCard")) {
+                current = {id: "MCP0001", description: "Control fixture", template: "STANDARD", billing: "On Demand"};
+                card(false);
+                renderTabs();
+                renderControls();
+                return;
+            }
+            const id = params.get("ProjectID");
+            current = id && store()[id];
+            if (current) card(false);
+            else list();
+        };
+        function create() {
+            const automatic = new URL(location.href).searchParams.has("FixtureAutomaticID");
+            current = {id: automatic ? "<NEW>_____" : "", description: "", template: "", billing: ""};
+            card(true);
+        }
+        function list() {
+            app.innerHTML = '<div class="top-bar-cont"><button data-cmd="Insert">Add New</button></div>' +
+                '<qp-grid id="Results" data-view="Results"><qp-filter-box><input aria-label="Search"></qp-filter-box>' +
+                '<table><thead><tr><th role="columnheader" key="Project__ContractCD">Project ID</th>' +
+                '<th role="columnheader" key="Description">Description</th></tr></thead><tbody></tbody></table>' +
+                '<div data-empty-grid hidden>No records</div></qp-grid>';
+            app.querySelector("[data-cmd=Insert]").onclick = create;
+            const filter = app.querySelector("input");
+            const rows = app.querySelector("tbody");
+            function apply() {
+                rows.replaceChildren();
+                for (const project of Object.values(store())) {
+                    if (!(project.id + " " + project.description).includes(filter.value)) continue;
+                    const row = rows.insertRow();
+                    const anchor = row.insertCell().appendChild(document.createElement("a"));
+                    anchor.href = "?ScreenId=PM301000&ProjectID=" + encodeURIComponent(project.id);
+                    anchor.textContent = project.id;
+                    row.insertCell().textContent = project.description;
+                }
+                app.querySelector("[data-empty-grid]").hidden = Boolean(rows.rows.length);
+            }
+            filter.oninput = apply;
+            apply();
+        }
+        function card(draft) {
+            app.innerHTML =
+                '<div class="top-bar-cont"><button data-cmd="Insert">Add New</button>' +
+                '<button data-cmd="Save">Save</button></div>' +
+                '<section data-container="Project_form" ' + (draft ? 'data-record-state="new"' : '') + '>' +
+                '<qp-fieldset id="formSlotA">' +
+                '<qp-field element="edProject-ContractCD"><label for="projectCode">Project ID</label>' +
+                '<input id="projectCode" maxlength="12" value="' + safe("id") + '"></qp-field>' +
+                '<qp-field element="edProject-TemplateID" data-selected-key="' + safe("template") + '">' +
+                '<label for="template">Project Template</label>' +
+                (draft ? '<input id="template" value="' + safe("template") + '">' +
+                    '<button class="qp-field-editor__button" aria-label="Select template">Choose</button>' :
+                    '<span class="qp-selector-link"><span>' + safe("template") + '</span></span>') + '</qp-field>' +
+                '<qp-field element="edProject-Description"><label for="desc">Description</label>' +
+                '<input id="desc" value="' + safe("description") + '"></qp-field>' +
+                '<qp-field element="edProject-BillingType"><label for="billing">Billing Type</label>' +
+                '<input id="billing" readonly value="' + safe("billing") + '"></qp-field>' +
+                '</qp-fieldset></section>';
+            const body = document.body;
+            body.dataset.dirty = draft ? "true" : "false";
+            app.querySelector("[data-cmd=Insert]").onclick = create;
+            const save = app.querySelector("[data-cmd=Save]");
+            save.disabled = !draft;
+            for (const [id, key] of [["projectCode", "id"], ["desc", "description"]]) {
+                app.querySelector("#" + id).oninput = (evt) => {
+                    current[key] = evt.target.value;
+                    body.dataset.dirty = "true";
+                    save.disabled = false;
+                };
+            }
+            const selectTemplate = app.querySelector("button[aria-label='Select template']");
+            if (selectTemplate) selectTemplate.onclick = () => {
+                const picker = document.createElement("section");
+                picker.id = "project-template-picker";
+                picker.setAttribute("role", "dialog");
+                picker.setAttribute("aria-label", "Project Template");
+                picker.innerHTML = '<qp-filter-box><input aria-label="Search templates"></qp-filter-box>' +
+                    '<div data-loading="true">Loading</div><div class="fixture-lookup-results"></div>';
+                const search = picker.querySelector("input");
+                const results = picker.querySelector(".fixture-lookup-results");
+                const render = keys => {
+                    results.replaceChildren();
+                    results.toggleAttribute("data-empty-lookup", !keys.length);
+                    if (!keys.length) results.textContent = "No records";
+                    for (const key of keys) {
+                        const option = results.appendChild(document.createElement("button"));
+                        option.setAttribute("role", "option");
+                        option.dataset.lookupKey = option.textContent = key;
+                        option.onclick = () => {
+                            if (current.id === "<NEW>_____") current.id = "<NEW>";
+                            current.template = key;
+                            current.billing = "On Demand";
+                            card(true);
+                        };
+                    }
+                };
+                app.appendChild(picker);
+                setTimeout(() => {
+                    picker.querySelector("[data-loading]")?.remove();
+                    render(["STANDARD"]);
+                }, 240);
+                search.onkeydown = event => {
+                    if (event.key === "Enter") render(["STANDARD", "TRAINING"].filter(key => key.includes(search.value)));
+                };
+            };
+            save.onclick = () => {
+                if (!current.id || !current.template || !current.description) {
+                    const error = document.createElement("p");
+                    error.setAttribute("role", "alert");
+                    error.textContent = "Project ID, template, and description are required.";
+                    app.appendChild(error);
+                    return;
+                }
+                if (current.id === "<NEW>") current.id = "PR0001";
+                localStorage.setItem("modern-project-fixture", JSON.stringify({...store(), [current.id]: current}));
+                history.replaceState(null, "", "?ScreenId=PM301000&ProjectID=" + encodeURIComponent(current.id));
+                card(false);
+                document.body.dataset.saveStatus = "saved";
+            };
+        }
+        function renderTabs() {
+            app.insertAdjacentHTML("beforeend", '<qp-tabbar id="ProjectTabs">' +
+                '<div class="qp-tabbar" id="ProjectTabs_tabbar">' +
+                '<button class="qp-tabbar-tab qp-tabbar-active" tabid="SummaryTab">Summary</button>' +
+                '<button class="qp-tabbar-tab" tabid="TasksTab">Tasks</button>' +
+                '<button class="qp-tabbar-opener">More tabs</button></div></qp-tabbar>' +
+                '<div role="tablist" aria-label="Custom tabs">' +
+                '<button id="customOverview" role="tab" aria-selected="true">Overview</button>' +
+                '<button id="customTasks" role="tab" aria-selected="false">Tasks</button></div>');
+            const bar = app.querySelector("#ProjectTabs_tabbar");
+            const opener = bar.querySelector(".qp-tabbar-opener");
+            function select(header) {
+                bar.querySelector(".qp-tabbar-active").classList.remove("qp-tabbar-active");
+                header.classList.add("qp-tabbar-active");
+            }
+            for (const header of bar.querySelectorAll(".qp-tabbar-tab")) header.onclick = () => select(header);
+            opener.onclick = () => {
+                opener.classList.add("qp-tabbar-opened");
+                const menu = document.createElement("div");
+                menu.className = "qp-tabbar-menu";
+                menu.innerHTML = '<button class="qp-tabbar-menu-item" id="ProjectTabs_BudgetTab_hidden" ' +
+                    'tabid="BudgetTab">Budget</button>';
+                app.appendChild(menu);
+                menu.firstElementChild.onclick = () => {
+                    const header = document.createElement("button");
+                    header.className = "qp-tabbar-tab";
+                    header.setAttribute("tabid", "BudgetTab");
+                    header.textContent = "Budget";
+                    bar.insertBefore(header, opener);
+                    header.onclick = () => select(header);
+                    select(header);
+                    menu.remove();
+                    opener.classList.remove("qp-tabbar-opened");
+                };
+            };
+            const custom = app.querySelector('[role="tablist"]');
+            for (const button of custom.querySelectorAll('[role="tab"]')) button.onclick = () => {
+                custom.querySelector('[aria-selected="true"]').setAttribute("aria-selected", "false");
+                button.setAttribute("aria-selected", "true");
+            };
+        }
+        function renderControls() {
+            const toolbar = app.querySelector(".top-bar-cont");
+            toolbar.insertAdjacentHTML("beforeend", '<button data-cmd="Activate">Activate</button>' +
+                '<div id="pnlSettings"><div class="qp-menu" id="fixture_menu">' +
+                '<button class="qp-menu-opener">Settings</button></div></div>');
+            toolbar.querySelector('[data-cmd="Activate"]').onclick = () => {
+                app.querySelector("#status").value = "Active";
+            };
+            const fieldset = app.querySelector("qp-fieldset");
+            fieldset.insertAdjacentHTML("beforeend",
+                '<qp-field element="edProject-Status"><input id="status" value="In Planning"></qp-field>' +
+                '<qp-field element="edProject-Category"><label for="category">Category</label>' +
+                '<select id="category"><option value="A">Alpha</option><option value="B">Beta</option></select></qp-field>' +
+                '<qp-field element="edBilling-Type"><label for="billing-period">Billing Period</label>' +
+                '<div class="drop-down__editor" id="billingPeriodPicker" role="combobox" aria-controls="billingPeriodOptions">' +
+                '<input id="billing-period" class="drop-down__display-text" value="Month" style="visibility:hidden">' +
+                '<button type="button" class="buttonsCont">Month</button></div>' +
+                '<div id="billingPeriodOptions" hidden><button type="button" role="option">On Demand</button></div></qp-field>');
+            const options = fieldset.querySelector("#billingPeriodOptions");
+            const opener = fieldset.querySelector("#billingPeriodPicker .buttonsCont");
+            opener.onclick = () => { options.hidden = false; };
+            options.querySelector("button").onclick = () => {
+                opener.textContent = fieldset.querySelector("#billing-period").value = "On Demand";
+                options.hidden = true;
+            };
+            app.insertAdjacentHTML("beforeend", '<qp-grid id="BudgetGrid"><table><thead><tr>' +
+                '<th key="Task">Task</th><th key="Amount">Amount</th></tr></thead><tbody><tr>' +
+                '<td>REVENUE</td><td id="amount">0.00</td></tr></tbody></table></qp-grid>' +
+                '<qp-long-run><div class="qp-lr qp-status-completedwithwarning">' +
+                '<span class="qp-lr-message">Check test settings. password=fixture-secret</span></div></qp-long-run>' +
+                '<input id="searchInput" aria-label="Search"><div id="rightColumn"></div>' +
+                '<button id="btnHelp">Help</button><div id="pnlQuickHelp" hidden><iframe id="quickHelp"></iframe></div>');
+            const help = app.querySelector("#pnlQuickHelp");
+            app.querySelector("#btnHelp").onclick = () => {
+                help.hidden = !help.hidden;
+                if (!help.hidden) help.querySelector("iframe").srcdoc = '<article><h1>Projects</h1>' +
+                    '<h2>Billing Settings</h2><p>Verify the billing period.</p>' +
+                    '<h2>Related</h2><a href="/Demo/Help?PageID=guide&token=fixture-secret" ' +
+                    'target="_blank">Project guide</a></article>';
+            };
+            app.querySelector("#amount").ondblclick = ({currentTarget: cell}) => {
+                if (cell.firstElementChild) return;
+                const value = cell.textContent;
+                const editor = document.createElement("input");
+                editor.dataset.gridEditor = "true";
+                editor.value = value;
+                cell.replaceChildren(editor);
+                editor.focus();
+                editor.addEventListener("blur", () => { cell.textContent = editor.value; }, {once: true});
+            };
+            const search = app.querySelector("#searchInput");
+            search.oninput = () => {
+                app.querySelector("#rightColumn").innerHTML = search.value === "PM301000"
+                    ? '<a href="#" data-href="?ScreenId=PM301000" class="list-group-item">Projects</a>' : "";
+            };
+            const menuHost = app.querySelector("#fixture_menu");
+            menuHost.querySelector("button").onclick = () => {
+                const menu = document.createElement("div");
+                menu.id = "fixture_menu_items";
+                menu.innerHTML = '<button class="qp-menu-item" id="about">About...</button>' +
+                    '<button class="qp-menu-item" id="trace">Trace...</button>';
+                app.appendChild(menu);
+                menu.querySelector("#about").onclick = () => {
+                    menu.remove();
+                    const dialog = document.createElement("ux-dialog");
+                    dialog.id = "pnlAbout";
+                    dialog.setAttribute("role", "dialog");
+                    dialog.innerHTML = '<span id="fixture_pnlAbout_lblVersion">25.201.0050</span>' +
+                        '<footer><button>OK</button></footer>';
+                    app.appendChild(dialog);
+                    dialog.querySelector("button").onclick = () => dialog.remove();
+                };
+                menu.querySelector("#trace").onclick = () => {
+                    menu.remove();
+                    window.open("Scripts/Trace/index.html", "_blank");
+                };
+            };
+        }
+        function renderFeature() {
+            const active = localStorage.getItem("fixture-feature") === "true";
+            app.innerHTML = '<div class="top-bar-cont"><div class="qp-tool-bar" id="FeatureToolbar">' +
+                '<button data-cmd="Insert">Modify</button>' +
+                '<button class="qp-tool-bar-opener" id="FeatureToolbar_MenuOpener">More Actions</button></div></div>' +
+                '<qp-fieldset id="Features_form"><qp-field element="edFeatures-Status">' +
+                '<input id="featureStatus" value="Validated" readonly></qp-field>' +
+                '<qp-field element="edFeatures-Construction"><input id="construction" type="checkbox" disabled>' +
+                '<label for="construction">Construction</label></qp-field></qp-fieldset>';
+            const feature = app.querySelector("#construction");
+            const status = app.querySelector("#featureStatus");
+            feature.checked = active;
+            app.querySelector('[data-cmd=Insert]').onclick = () => {
+                status.value = "Pending Activation";
+                feature.disabled = false;
+            };
+            app.querySelector(".qp-tool-bar-opener").onclick = () => {
+                if (feature.disabled) return;
+                const menu = document.createElement("div");
+                menu.id = "FeatureToolbar_MenuOpener_menu_items";
+                menu.innerHTML = '<button role="menuitem">Enable</button>';
+                app.appendChild(menu);
+                menu.querySelector("button").onclick = () => {
+                    localStorage.setItem("fixture-feature", feature.checked);
+                    menu.remove();
+                    renderFeature();
+                };
+            };
+        }
+        screen();
+    </script>
+</body>
+</html>

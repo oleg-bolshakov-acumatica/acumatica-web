@@ -1,0 +1,17 @@
+{
+  "port": 8766,
+  "request_timeout_seconds": 45,
+  "token_file": "backend.token",
+  "chrome_data_dirs": [],
+  "discover_standard_chrome": false,
+  "managed_profile": "chrome",
+  "allow_chrome_save_prompts": false,
+  "include_metrics": false,
+  "request_log": "normal",
+  "default_training_profile": "admin",
+  "training_profiles": {},
+  "record_keys": {
+    "PM301000": ["Project.ContractCD"]
+  },
+  "site_base_urls": []
+}

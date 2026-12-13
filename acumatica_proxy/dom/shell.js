@@ -1,0 +1,182 @@
+((options) => {
+    const root = new URL(options.base);
+    const inside = (url) => url.origin === root.origin && url.pathname.startsWith(root.pathname);
+    if (!inside(location)) return {state: "tab_site_changed"};
+    const frame = document.querySelector("iframe#main");
+    let active = document;
+    try {
+        if (frame?.contentDocument && inside(new URL(frame.contentDocument.URL))) active = frame.contentDocument;
+    } catch {
+        // Controls in other origins are outside this adapter's scope.
+    }
+    const visible = (el) => Boolean(el?.getClientRects().length &&
+        el.checkVisibility({opacityProperty: true, visibilityProperty: true}) &&
+        !el.closest('[hidden], [aria-hidden=true]'));
+    const all = (area, selector) => [...(area?.querySelectorAll(selector) || [])].filter(visible);
+    const one = (items) => items.length === 1 ? items[0] : null;
+    const text = (el) => (el?.getAttribute("aria-label") || el?.title || el?.innerText || "").trim();
+    const caption = (el) => text(el).replace(/(?:\.{3}|…)$/, "").toLowerCase();
+    const dialogSelector = 'ux-dialog, [role=dialog], dialog[open]';
+    const dialogs = [...new Set([document, active])].flatMap(doc => all(doc, dialogSelector));
+    const point = (el) => {
+        if (!visible(el) || el.closest('[disabled], [aria-disabled=true], .disabled')) return null;
+        let doc = el.ownerDocument;
+        el.scrollIntoView({block: "nearest", inline: "nearest", behavior: "instant"});
+        const r = el.getBoundingClientRect();
+        let x = r.x + r.width / 2, y = r.y + r.height / 2;
+        if (!el.contains(doc.elementFromPoint(x, y))) return null;
+        while (doc !== document) {
+            const parent = doc.defaultView.frameElement;
+            if (!parent) return null;
+            const rect = parent.getBoundingClientRect();
+            doc = parent.ownerDocument;
+            x += rect.x + parent.clientLeft;
+            y += rect.y + parent.clientTop;
+            if (!parent.contains(doc.elementFromPoint(x, y))) return null;
+        }
+        return {x, y};
+    };
+
+    if (options.mode === "about") {
+        const panel = dialogs.find(el => el.id === "pnlAbout" || /^about(?: acumatica)?(?: erp)?$/.test(
+            caption(el.querySelector("h1, h2, h3, [role=heading], ux-dialog-header") || el)));
+        if (!panel) return {open: false};
+        const field = one(all(panel, '[id$="pnlAbout_lblVersion"], [data-application-build]'));
+        const value = field ? text(field) : (panel.innerText || "").match(/\b(?:build|version)\s*[:#]?\s*(\d+\.\d+\.\d+(?:\.\d+)?)/i)?.[1];
+        const build = value?.match(/\b\d+\.\d+\.\d+(?:\.\d+)?\b/)?.[0] || null;
+        return {open: true, build};
+    }
+
+    if (options.mode === "settings") {
+        if (dialogs.length) return {blocked: true};
+        const owner = one(all(active, "#pnlSettings .qp-menu"));
+        const standard = owner?.id && active.getElementById(owner.id + "_items");
+        const popup = visible(standard) ? standard : null;
+        const item = options.item;
+        if (popup) {
+            const exact = one(all(popup, ".qp-menu-item").filter(el => el.id.toLowerCase() === item));
+            const fallback = one(all(popup, ".qp-menu-item, [role=menuitem]").filter(el => caption(el) === item));
+            return {point: point(exact || fallback)};
+        }
+        if (owner?.classList.contains("qp-selected")) return {};
+        const buttons = 'button, [role=button], [role=menuitem], a';
+        const fallback = [document, ...(active === document ? [] : [active])].flatMap(doc =>
+            all(doc, "header, [role=banner], [role=menu]").flatMap(area => all(area, buttons)));
+        const inMenu = one([...new Set(fallback)].filter(el => el.closest('[role=menu]') && caption(el) === item));
+        if (inMenu) return {point: point(inMenu)};
+        const opener = owner?.querySelector(".qp-menu-opener") ||
+            one([...new Set(fallback)].filter(el => caption(el) === "settings"));
+        return {opener: point(opener)};
+    }
+
+    if (options.mode === "help") {
+        if (dialogs.length) return {state: "manual_dialog"};
+        const current = new URL(active.URL);
+        const id = Array.from(current.searchParams).find(([key]) => key.toLowerCase() === "screenid")?.[1] ||
+            current.pathname.split("/").at(-1)?.split(".")[0];
+        if (/^[A-Z]{2}\d{4}[A-Z0-9]{2}$/i.test(id || "") && id.toUpperCase() !== options.screen) {
+            return {state: "screen_changed"};
+        }
+        const helpButton = document.querySelector("#btnHelp") ||
+            one(all(document, "header [aria-label], [role=banner] [aria-label]").filter(el => caption(el) === "help"));
+        const quick = document.querySelector("#pnlQuickHelp");
+        const full = document.querySelector("#helpCont");
+        const panels = [
+            [quick, document.querySelector("iframe#quickHelp")],
+            [full, document.querySelector("iframe#help")],
+        ];
+        let article = null;
+        let links = [];
+        for (const [pane, element] of panels) {
+            if (!visible(pane) || !visible(element)) continue;
+            try {
+                const helpDoc = element.contentDocument;
+                if (!helpDoc || !(["about:blank", "about:srcdoc"].includes(helpDoc.URL) ||
+                    inside(new URL(helpDoc.URL)))) continue;
+                article = helpDoc.querySelector("article, main, .screen-help") || helpDoc.body;
+                links = all(article, "a[href]").filter(el => text(el));
+                if (article?.innerText.trim()) break;
+            } catch {
+                // A cross-origin article can only be read from its verified browser target.
+            }
+        }
+        const close = visible(quick) ? point(helpButton) : visible(full) ?
+            point(full.querySelector('[data-cmd="close-help"]')) : null;
+        if (!article?.innerText.trim()) {
+            return {state: helpButton?.classList.contains("spinner-pulse") || visible(quick) || visible(full)
+                ? "help_pending" : "help_closed", opener: point(helpButton), close};
+        }
+        const safeUrl = (el) => {
+            try {
+                const url = new URL(el.getAttribute("href"), el.ownerDocument.baseURI === "about:blank"
+                    ? location.href : el.ownerDocument.baseURI);
+                const publicHelp = url.protocol === "https:" &&
+                    ["beacon.acumatica.com", "help.acumatica.com", "docs.acumatica.com"].includes(url.hostname);
+                const internalHelp = inside(url) &&
+                    (/\/(?:[A-Za-z]*Wiki[A-Za-z]*|Help)(?:\/|\.aspx$|$)/i.test(url.pathname) ||
+                     url.searchParams.has("pageID") || el.getAttribute("href").startsWith("#"));
+                if (url.username || url.password || !(internalHelp || publicHelp)) return null;
+                const kept = new URLSearchParams();
+                for (const [key, value] of url.searchParams) {
+                    if (/^(pageid|wikiname|contentid|section)$/i.test(key) && /^[a-z0-9_~-]{1,128}$/i.test(value)) {
+                        kept.set(key, value);
+                    }
+                }
+                url.search = kept.toString();
+                if (!/^#[a-z0-9_~-]{1,120}$/i.test(url.hash)) url.hash = "";
+                return url.href;
+            } catch {
+                return null;
+            }
+        };
+        const headings = all(article, "h1,h2,h3,h4");
+        const match = (el) => options.topic && caption(el) === options.topic.trim().toLowerCase();
+        const heading = one(headings.filter(match));
+        if (heading) {
+            heading.scrollIntoView({block: "nearest", behavior: "instant"});
+            const parts = [];
+            for (let item = heading.nextElementSibling; item && !/^H[1-4]$/.test(item.tagName); item = item.nextElementSibling) {
+                if (visible(item)) parts.push(item.innerText || "");
+            }
+            return {state: "section_observed", title: text(heading).slice(0, 256),
+                excerpt: parts.join("\n").trim().slice(0, 1600), close};
+        }
+        const choices = links.filter(match).filter(el => safeUrl(el));
+        const link = one(choices);
+        return {state: options.topic ? choices.length > 1 ? "help_topic_ambiguous" :
+            link ? "help_topic_found" : "help_topic_unavailable" : "help_observed",
+            title: text(headings[0]).slice(0, 256), excerpt: article.innerText.trim().slice(0, 1200),
+            sections: [...links.map(el => ({title: text(el).slice(0, 256), url: safeUrl(el)})),
+                ...headings.slice(1).map(el => ({title: text(el).slice(0, 256), url: null}))].slice(0, 20),
+            topic_point: point(link), topic_url: link ? safeUrl(link) : null, close};
+    }
+
+    const input = one(all(document, "#searchInput"));
+    if (!input || input.disabled) return {state: "search_unavailable"};
+    if (options.mode === "search_input") {
+        if (dialogs.length) return {state: "manual_dialog"};
+        return {state: "ready", point: point(input), has_value: Boolean(input.value),
+            own_query: input.value.trim().toUpperCase() === options.screen};
+    }
+    const area = one(all(document, "#rightColumn"));
+    if (!area || input.value.trim().toUpperCase() !== options.screen) return {state: "search_waiting"};
+    const mode = document.querySelector("#searchOptions");
+    if (mode && !visible(mode)) return {state: "search_waiting"};
+    const empty = all(area, ".search-failed").some(el => text(el).toUpperCase().includes(options.screen));
+    const links = all(area, "a.list-group-item, [role=option][data-screen-id]");
+    return {state: empty ? "not_found" : links.length ? "observed" : "search_waiting", results: links.slice(0, 12).map(el => {
+        const route = el.getAttribute("data-href") || el.getAttribute("href");
+        let linked = null;
+        try {
+            if (route && !route.startsWith("javascript:")) linked = new URL(route, location.href);
+        } catch {
+            // Unusable links can still provide their visible captions.
+        }
+        const query = linked && inside(linked) ? Array.from(linked.searchParams).find(([key]) => key.toLowerCase() === "screenid")?.[1] : null;
+        const label = text(el).slice(0, 256);
+        const prefix = label.match(/^([A-Z]{2}[A-Z0-9]{6})\s+[–-]\s+/i);
+        const code = el.getAttribute("data-screen-id") || el.getAttribute("data-screenid") || query || prefix?.[1];
+        return {screen_id: /^[A-Z]{2}[A-Z0-9]{6}$/i.test(code || "") ? code.toUpperCase() : null,
+            caption: prefix ? label.slice(prefix[0].length) : label};
+    }), truncated: links.length > 12};
+})

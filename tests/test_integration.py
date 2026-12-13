@@ -1,0 +1,487 @@
+import asyncio
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+from queue import Queue
+import secrets
+import socket
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from threading import Thread
+import time
+from types import SimpleNamespace
+import unittest
+
+from acumatica_contract import OperationError, TOOLS, decode_json, json_bytes
+from acumatica_contract.config import Config
+from acumatica_mcp.backend import BackendClient
+from acumatica_proxy.browser import Browser, debug_endpoint
+from scripts.mcp_session import StdioSession
+from scripts.project_smoke import create_project
+from tests.test_cdp import frame, read_client_frame, upgrade
+
+
+ROOT = Path(__file__).resolve().parents[1]
+MODERN = {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+          "io.modelcontextprotocol/clientCapabilities": {}}
+
+
+class FixtureSite(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def do_GET(self):
+        if self.path == "/Demo/entity":
+            self.server.entity_calls.append((self.headers.get("Accept"), bool(self.headers.get("Cookie"))))
+            content_type = "application/json"
+            body = json_bytes({"version": {"acumaticaBuildVersion": "25.201.0050",
+                                           "databaseVersion": "25.201.0042"}})
+        elif self.path.startswith("/Demo/Main"):
+            content_type = "text/html"
+            body = (ROOT / "tests" / "fixtures" / "modern-project.html").read_bytes()
+        elif self.path == "/Demo/Scripts/Trace/index.html":
+            content_type = "text/html"
+            body = (ROOT / "tests" / "fixtures" / "trace.html").read_bytes()
+        elif self.path.startswith("/Demo/Help?"):
+            content_type = "text/html"
+            body = (b'<iframe id="help" src="/Demo/Wiki/Loading.aspx"></iframe>'
+                    b'<script>setTimeout(() => {document.getElementById("help").src = '
+                    b'"/Demo/Wiki/ShowWiki.aspx?PageID=guide";}, 350);</script>')
+        elif self.path == "/Demo/Wiki/Loading.aspx":
+            content_type = "text/html"
+            body = b"<title>Loading</title><p>Loading article.</p>"
+        elif self.path.startswith("/Demo/Wiki/ShowWiki.aspx"):
+            content_type = "text/html"
+            body = b"<article><h1>Project guide</h1><p>Use your project's billing settings.</p></article>"
+        elif self.path == "/Demo/Frames/Login.aspx?FixtureTenant=1":
+            content_type = "text/html"
+            body = (b"<title>Acumatica</title><form method='post'>"
+                    b"<input id='txtUser' name='username'><input id='txtPass' name='password' type='password'>"
+                    b"<select id='cmbCompany' name='tenant'><option value='A'>Tenant Alpha</option>"
+                    b"<option value='B'>Tenant Beta</option></select><button id='btnLogin'>Sign In</button></form>")
+        else:
+            content_type = "text/html"
+            body = (b"<title>Acumatica</title><form><input id='txtUser'>"
+                    b"<input id='txtPass' type='password'></form>")
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        if content_type == "text/html":
+            self.send_header("Set-Cookie", "fixture=sample; Path=/")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        body = self.rfile.read(min(4096, int(self.headers.get("Content-Length", 0))))
+        if self.path == "/Demo/Frames/Login.aspx?FixtureTenant=1" and body == (
+                b"username=admin&password=fixture-password&tenant=B"):
+            self.send_response(303)
+            self.send_header("Location", "/Demo/Main?ScreenId=PM301000&FixtureTenant=B")
+            self.end_headers()
+        else:
+            self.send_error(400)
+
+
+class ProcessTests(unittest.TestCase):
+    def setUp(self):
+        local = ROOT / ".local"
+        local.mkdir(exist_ok=True)
+        temporary = TemporaryDirectory(prefix="test-", dir=local.resolve(), ignore_cleanup_errors=True)
+        self.addCleanup(temporary.cleanup)
+        self.directory = Path(temporary.name)
+        with socket.socket() as connection:
+            connection.bind(("127.0.0.1", 0))
+            port = connection.getsockname()[1]
+        (self.directory / "token").write_text(secrets.token_urlsafe(32), encoding="ascii")
+        self.settings = {"port": port, "token_file": "token", "managed_profile": "chrome",
+                         "request_timeout_seconds": 15, "discover_standard_chrome": False, "request_log": "off"}
+        self.config_path = self.directory / "config.json"
+        self.save_settings()
+        self.client = BackendClient(self.config_path)
+
+    def save_settings(self):
+        self.config_path.write_text(json.dumps(self.settings), encoding="utf-8")
+
+    def spawn(self, module):
+        process = subprocess.Popen(
+            [sys.executable, "-m", module, "--config", str(self.config_path)],
+            cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        self.addCleanup(self.stop, process)
+        return process
+
+    @staticmethod
+    def stop(process):
+        if process.stdin and not process.stdin.closed:
+            process.stdin.close()
+        if process.poll() is None:
+            process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=5)
+        for stream in (process.stdout, process.stderr):
+            if stream:
+                stream.close()
+
+    def backend(self):
+        process = self.spawn("acumatica_proxy")
+        config = Config(self.config_path)
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline and process.poll() is None:
+            try:
+                return process, self.client.request(config, "GET", "/health")
+            except OperationError:
+                time.sleep(0.1)
+        detail = process.stderr.read().decode(errors="replace") if process.poll() is not None else "timed out"
+        self.fail(f"Backend did not start: {detail}")
+
+    def facade(self):
+        process = self.spawn("acumatica_mcp")
+        replies = Queue()
+
+        def read():
+            try:
+                for line in process.stdout:
+                    replies.put(decode_json(line))
+            except (OSError, ValueError):
+                pass
+
+        Thread(target=read, daemon=True).start()
+        sequence = 0
+
+        def call(method, params=None):
+            nonlocal sequence
+            sequence += 1
+            process.stdin.write(json_bytes({"jsonrpc": "2.0", "id": sequence,
+                                            "method": method, "params": params or {}}) + b"\n")
+            process.stdin.flush()
+            message = replies.get(timeout=21)
+            self.assertEqual(message["id"], sequence)
+            return message
+
+        return call
+
+    @staticmethod
+    def tool(facade, name, arguments=None, *, modern=False):
+        params = {"name": name, "arguments": arguments or {}}
+        if modern:
+            params["_meta"] = MODERN
+        return facade("tools/call", params)["result"]["structuredContent"]
+
+    def test_discovery_and_recovery_with_same_facade(self):
+        facade = self.facade()
+        initialize = facade("initialize", {"protocolVersion": "2025-11-25"})["result"]
+        self.assertEqual(initialize["protocolVersion"], "2025-11-25")
+        self.assertEqual([tool["name"] for tool in facade("tools/list")["result"]["tools"]],
+                         list(TOOLS))
+        self.assertEqual(self.tool(facade, "list_sites")["error"]["code"], "backend_unavailable")
+        backend, health = self.backend()
+        self.assertEqual(health["status"], "ok")
+        self.assertIn("sites", self.tool(facade, "list_sites"))
+        backend.terminate()
+        backend.wait(timeout=5)
+        self.assertEqual(self.tool(facade, "list_sites")["error"]["code"], "backend_unavailable")
+        self.backend()
+        self.assertIn("chrome", self.tool(facade, "list_sites"))
+
+    def test_request_console_uses_only_request_metadata(self):
+        self.settings["request_log"] = "normal"
+        self.save_settings()
+        process, _ = self.backend()
+        facade = self.facade()
+        facade("initialize", {"protocolVersion": "2025-11-25"})
+        response = self.tool(facade, "open_site", {"url": "https://user:fixture-secret@example.test/"})
+        self.assertEqual(response["error"]["code"], "invalid_url")
+        process.terminate()
+        process.wait(timeout=5)
+        logs = process.stderr.read().decode()
+        self.assertRegex(logs, r"request started tool=open_site id=[0-9a-f]{32}")
+        self.assertIn("status=invalid_url outcome=not_applied", logs)
+        self.assertNotIn("fixture-secret", logs)
+        self.assertNotIn("example.test", logs)
+
+    def test_modern_protocol_and_backend_authentication(self):
+        self.backend()
+        facade = self.facade()
+        discovered = facade("server/discover", {"_meta": MODERN})["result"]
+        self.assertEqual(discovered["supportedVersions"], ["2026-07-28"])
+        self.assertEqual(facade("tools/list", {"_meta": MODERN})["result"]["resultType"], "complete")
+        self.assertIn("sites", self.tool(facade, "list_sites", modern=True))
+        bad = {"io.modelcontextprotocol/protocolVersion": "2100-01-01"}
+        self.assertEqual(facade("tools/list", {"_meta": bad})["error"]["code"], -32022)
+        (self.directory / "token").write_text(secrets.token_urlsafe(32), encoding="ascii")
+        self.assertEqual(self.tool(facade, "list_sites", modern=True)["error"]["code"], "backend_auth_failed")
+
+    def test_site_flow_over_local_cdp(self):
+        profile = self.directory / "fixture-profile"
+        profile.mkdir()
+        base = "http://example.test:30257/Demo/"
+        url = base + "Frames/Login.aspx?ReturnUrl=%2f"
+        targets = {"seed": url, "unrelated": "https://example.net/"}
+        commands = Queue()
+        controllers = Queue()
+        entity_calls = []
+
+        async def handler(reader, writer):
+            try:
+                await upgrade(reader, writer)
+                while True:
+                    _, data = await read_client_frame(reader)
+                    command = decode_json(data)
+                    method, params = command["method"], command["params"]
+                    session = command.get("sessionId")
+                    commands.put((method, session))
+                    result = {}
+                    if method == "Target.getTargets":
+                        result = {"targetInfos": [{"type": "page", "targetId": key, "url": address}
+                                                  for key, address in targets.items()]}
+                    elif method == "Target.createTarget":
+                        targets["new"] = params["url"]
+                        result = {"targetId": "new"}
+                    elif method == "Target.attachToTarget":
+                        result = {"sessionId": params["targetId"]}
+                    elif method == "Page.getFrameTree":
+                        result = {"frameTree": {"frame": {"id": session, "securityOrigin": "http://example.test:30257"}}}
+                    elif method == "Page.createIsolatedWorld":
+                        result = {"executionContextId": 10}
+                    elif method == "Runtime.evaluate":
+                        expression = params["expression"]
+                        if 'credentials: "omit"' in expression:
+                            entity_calls.append(expression)
+                            value = {"version": {"acumaticaBuildVersion": "25.201.0050",
+                                                 "databaseVersion": "25.201.0042"}}
+                        else:
+                            value = {"url": targets[session], "product": True, "login_state": "login_required"}
+                        result = {"result": {"value": value}}
+                    response = {"id": command["id"], "result": result}
+                    if session is not None:
+                        response["sessionId"] = session
+                    writer.write(frame(0x81, json_bytes(response)))
+                    await writer.drain()
+            except (asyncio.IncompleteReadError, OSError):
+                pass
+            finally:
+                writer.close()
+
+        async def serve():
+            stop = asyncio.Event()
+            async with await asyncio.start_server(handler, "127.0.0.1", 0) as listener:
+                port = listener.sockets[0].getsockname()[1]
+                controllers.put((port, asyncio.get_running_loop(), stop))
+                await stop.wait()
+
+        thread = Thread(target=lambda: asyncio.run(serve()), daemon=True)
+        thread.start()
+        port, loop, stop = controllers.get(timeout=5)
+
+        def finish():
+            loop.call_soon_threadsafe(stop.set)
+            thread.join(timeout=5)
+
+        self.addCleanup(finish)
+        (profile / "DevToolsActivePort").write_text(f"{port}\n/devtools/browser/mock\n", encoding="ascii")
+        self.settings["chrome_data_dirs"] = [str(profile)]
+        self.save_settings()
+        self.backend()
+        facade = self.facade()
+        facade("initialize", {"protocolVersion": "2025-11-25"})
+        first = self.tool(facade, "list_sites")
+        self.assertEqual([site["base_url"] for site in first["sites"]], [base])
+        first_commands = list(commands.queue)
+        self.tool(facade, "list_sites")
+        self.assertEqual(list(commands.queue)[len(first_commands):], [("Target.getTargets", None)])
+        self.assertNotIn(("Page.getFrameTree", "unrelated"), first_commands)
+        opened = self.tool(facade, "open_site", {"url": url})
+        args = {"tab_id": opened["tab_id"]}
+        self.assertEqual(opened["base_url"], base)
+        version = self.tool(facade, "get_site_info", args)
+        self.assertEqual(version["application_build"]["value"], "25.201.0050")
+        self.assertEqual(version["database_version"]["value"], "25.201.0042")
+        self.assertEqual(self.tool(facade, "get_site_info", args, modern=True), version)
+        self.assertEqual(len(entity_calls), 1)
+        self.assertIn(base, entity_calls[0])
+        self.tool(facade, "get_site_info", {**args, "refresh": True})
+        self.assertEqual(len(entity_calls), 2)
+        del targets["new"]
+        self.tool(facade, "list_sites")
+        self.assertEqual(self.tool(facade, "get_site_info", args)["error"]["code"], "stale_tab")
+
+    @unittest.skipUnless(os.environ.get("ACUMATICA_TEST_CHROME"), "Set ACUMATICA_TEST_CHROME to run in installed Chrome")
+    def test_real_chrome_site_and_versions(self):
+        site = ThreadingHTTPServer(("127.0.0.1", 0), FixtureSite)
+        site.entity_calls = []
+        self.addCleanup(site.server_close)
+        Thread(target=site.serve_forever, daemon=True).start()
+        self.addCleanup(site.shutdown)
+        base = f"http://127.0.0.1:{site.server_port}/Demo/"
+        profile = self.directory / "chrome-test"
+        self.settings.update(chrome_data_dirs=[str(profile)], site_base_urls=[base])
+        self.save_settings()
+        self.start_chrome(profile, base + "Frames/Login.aspx?ReturnUrl=%2f")
+        self.backend()
+        facade = self.facade()
+        facade("initialize", {"protocolVersion": "2025-11-25"})
+        found = self.tool(facade, "list_sites")
+        self.assertIn(base, [item["base_url"] for item in found.get("sites", [])], found)
+        opened = self.tool(facade, "open_site", {"url": base + "Frames/Login.aspx?ReturnUrl=%2f"})
+        self.assertEqual(opened.get("base_url"), base, opened)
+        args = {"tab_id": opened["tab_id"]}
+        result = self.tool(facade, "get_site_info", args)
+        self.assertEqual(result["application_build"]["value"], "25.201.0050", result)
+        self.assertEqual(result["database_version"]["value"], "25.201.0042", result)
+        self.assertEqual(self.tool(facade, "get_site_info", args), result)
+        self.tool(facade, "get_site_info", {**args, "refresh": True})
+        self.assertEqual(site.entity_calls, [("application/json", False)] * 2)
+
+    @unittest.skipUnless(os.environ.get("ACUMATICA_TEST_CHROME"), "Set ACUMATICA_TEST_CHROME to run in installed Chrome")
+    def test_real_chrome_project_from_template(self):
+        site = ThreadingHTTPServer(("127.0.0.1", 0), FixtureSite)
+        site.entity_calls = []
+        self.addCleanup(site.server_close)
+        Thread(target=site.serve_forever, daemon=True).start()
+        self.addCleanup(site.shutdown)
+        base = f"http://127.0.0.1:{site.server_port}/Demo/"
+        profile = self.directory / "chrome-test"
+        self.settings.update(chrome_data_dirs=[str(profile)], site_base_urls=[base])
+        self.save_settings()
+        self.start_chrome(profile, base + "Main?ScreenId=PM301000")
+        self.backend()
+        with StdioSession(self.config_path) as facade:
+            args = SimpleNamespace(base_url=base, tenant="Demo", tab_id=None, profile=None, project_id="MCP0001",
+                                   customer=None, template="TRAINING", description="Browser fixture from template")
+            result = create_project(facade, args)
+            self.assertEqual(result["state"], "verified")
+            self.assertEqual(result["template"], "TRAINING")
+            self.assertEqual(result["record"]["key"], {"Project.ContractCD": "MCP0001"})
+            opened = facade.tool("open_site", url=base + "Main?ScreenId=PM301000&FixtureAutomaticID=1")
+            args.tab_id = opened["tab_id"]
+            args.project_id = None
+            generated = create_project(facade, args)
+            self.assertEqual(generated["record"]["key"], {"Project.ContractCD": "PR0001"})
+
+    @unittest.skipUnless(os.environ.get("ACUMATICA_TEST_CHROME"), "Set ACUMATICA_TEST_CHROME to run in installed Chrome")
+    def test_real_chrome_standard_controls(self):
+        site = ThreadingHTTPServer(("127.0.0.1", 0), FixtureSite)
+        site.entity_calls = []
+        self.addCleanup(site.server_close)
+        Thread(target=site.serve_forever, daemon=True).start()
+        self.addCleanup(site.shutdown)
+        base = f"http://127.0.0.1:{site.server_port}/Demo/"
+        profile = self.directory / "chrome-test"
+        self.settings.update(chrome_data_dirs=[str(profile)], site_base_urls=[base])
+        self.save_settings()
+        self.start_chrome(profile, base + "Main?ScreenId=PM301000&FixtureCard=1")
+        self.backend()
+        with StdioSession(self.config_path) as facade:
+            tab_id = facade.tool("list_sites")["sites"][0]["tab_id"]
+            snapshot = facade.tool("inspect_screen", tab_id=tab_id,
+                                   target={"kind": "fields", "name": "Description", "limit": 1})
+            self.assertEqual(snapshot["record_ref"]["key"], {"Project.ContractCD": "MCP0001"})
+            self.assertEqual(snapshot["fields"][0]["editor_kind"], "text")
+            self.assertEqual(snapshot["actions"], [])
+            tab_args = {"tab_id": tab_id, "screen_id": "PM301000"}
+            common = facade.tool("select_tab", **tab_args, tab_name="TasksTab")
+            self.assertEqual(common["state"], "selected")
+            with self.assertRaises(OperationError) as ambiguous:
+                facade.tool("select_tab", **tab_args, tab_name="Tasks")
+            self.assertEqual(ambiguous.exception.details["code"], "ambiguous_control")
+            overflow = facade.tool("select_tab", **tab_args, tab_name="BudgetTab", container="ProjectTabs")
+            self.assertEqual(overflow["screen_tab"]["name"], "BudgetTab")
+            self.assertEqual(overflow["state"], "selected")
+            generic = facade.tool("select_tab", **tab_args, tab_name="Tasks", container="Custom tabs")
+            self.assertEqual(generic["state"], "selected")
+            self.assertEqual(generic["screen_tab"]["name"], "customTasks")
+            self.assertTrue(generic["screen_tab"]["active"])
+            status = facade.tool("get_operation_status", tab_id=tab_id)
+            self.assertEqual(status["observations"][0]["status"], "completed_with_warning")
+            self.assertNotIn("fixture-secret", json.dumps(status))
+            stable = facade.tool("get_operation_status", tab_id=tab_id,
+                                 after=status["observation_id"], wait_ms=80)
+            self.assertFalse(stable["observation_changed"])
+            search = facade.tool("find_screen", tab_id=tab_id, screen_id="PM.30.10.00")
+            self.assertEqual(search["state"], "found")
+            help_page = facade.tool("get_screen_help", tab_id=tab_id)
+            self.assertIn("Billing Settings", [item["title"] for item in help_page["sections"]])
+            self.assertNotIn("fixture-secret", json.dumps(help_page))
+            billing_help = facade.tool("get_screen_help", tab_id=tab_id, topic="Billing Settings")
+            self.assertEqual(billing_help["state"], "section_observed")
+            self.assertEqual(billing_help["excerpt"], "Verify the billing period.")
+            guide = facade.tool("get_screen_help", tab_id=tab_id, topic="Project guide")
+            self.assertEqual(guide["state"], "section_observed")
+            self.assertIn("/Help?PageID=guide", guide["url"])
+            self.assertNotIn("fixture-secret", guide["url"])
+            self.assertIn("billing settings", guide["excerpt"])
+            self.assertEqual(facade.tool("get_screen_help", tab_id=tab_id, close=True)["state"], "help_closed")
+            logs = facade.tool("read_trace", tab_id=tab_id)
+            self.assertEqual(logs["entries"][0]["severity"], "error")
+            self.assertNotIn("synthetic-token", json.dumps(logs))
+            versions = facade.tool("get_site_info", tab_id=tab_id, source="about")
+            self.assertEqual(versions["application_build"]["source"], "about")
+            info = facade.tool("inspect_screen", tab_id=tab_id)
+            by_field = {entry["name"]: entry["ref"] for entry in info["fields"]}
+            choice = facade.tool("set_field", tab_id=tab_id, field_ref=by_field["Category"], value="Beta")
+            self.assertEqual(choice["state"], "updated")
+            period = facade.tool("set_field", tab_id=tab_id, field_ref=by_field["Type"], value="On Demand")
+            self.assertEqual(period["state"], "updated")
+            updated = facade.tool("set_grid_cell", tab_id=tab_id, grid_ref=info["grids"][0]["ref"],
+                                  key={"Task": "REVENUE"}, column="Amount", value="100.00")
+            self.assertEqual(updated["value"], "100.00")
+            action = facade.tool("invoke_action", tab_id=tab_id, screen_id="PM301000", command="Activate",
+                                 record_ref=info["record_ref"])
+            self.assertEqual(action["state"], "observed_transition")
+            feature_url = base + "Main?ScreenId=CS100000&FixtureFeature=1"
+            feature_tab = facade.tool("open_site", url=feature_url)["tab_id"]
+            for enabled in (True, False):
+                args = {"tab_id": feature_tab, "screen_id": "CS100000"}
+                facade.tool("invoke_action", **args, command="Modify")
+                pending = facade.tool("inspect_screen", tab_id=feature_tab, target={"kind": "fields"})
+                fields = {item["name"]: item for item in pending["fields"]}
+                self.assertEqual(fields["Status"]["value"], "Pending Activation")
+                facade.tool("set_field", tab_id=feature_tab, field_ref=fields["Construction"]["ref"], value=enabled)
+                facade.tool("invoke_action", **args, command="Enable")
+                reloaded = facade.tool("open_screen", **args, refresh=True)
+                fields = {item["name"]: item for item in reloaded["fields"]}
+                self.assertEqual(fields["Status"]["value"], "Validated")
+                self.assertIs(fields["Construction"]["value"], enabled)
+
+    def start_chrome(self, profile, url):
+        chrome = subprocess.Popen(
+            [os.environ["ACUMATICA_TEST_CHROME"], "--headless", f"--user-data-dir={profile}",
+             "--remote-debugging-port=0", "--no-first-run", url],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        )
+        self.addCleanup(self.stop, chrome)
+        self.addCleanup(self.stop_chrome, profile, chrome)
+        deadline = time.monotonic() + 12
+        while time.monotonic() < deadline and chrome.poll() is None:
+            try:
+                debug_endpoint(profile)
+                break
+            except (ValueError, OSError):
+                time.sleep(0.1)
+        else:
+            detail = chrome.stderr.read().decode(errors="replace") if chrome.poll() is not None else "timed out"
+            self.fail(f"Chrome did not expose CDP: {detail}")
+
+    @staticmethod
+    def stop_chrome(profile, process):
+        async def close():
+            browser = Browser(profile, False)
+            if await browser.connect():
+                try:
+                    await browser.cdp.call("Browser.close")
+                except OperationError:
+                    pass
+                finally:
+                    await browser.cdp.close()
+
+        if process.poll() is None:
+            asyncio.run(close())
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass

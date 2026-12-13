@@ -1,0 +1,22 @@
+# Operation follow-up
+
+Choose a postcondition before starting a command. Examples include the persistent status of a specific record, an invoice reference and amount on a project's Invoices tab, or a feature checkbox on a validated feature set.
+
+## Cold loads and readiness
+
+The first request after Chrome startup, sign-in, or a period of inactivity can take longer. A form, section, selector, or inquiry can also load its data on first use while the shell and toolbar are already visible. Reuse the authenticated tab and expect later calls to benefit from a warm session. Treat a fast prior call as one sample.
+
+- If `open_site` returns `site_unconfirmed`, keep its tab ID and check the same tab for the login form or signed-in site. For `screen_loading` or provisional navigation, recheck the same tab for the expected ScreenID and the control, record key, or grid needed next.
+- A ready shell, blank key, or empty initial grid can precede data binding. For a known record, wait for the exact key. For a selector or filtered grid, wait for rows, a completed search, or an explicit empty state. A bounded read that covers rendered rows establishes only what was visible.
+- Use the first conclusive result to proceed. Start with short bounded observations, then allow longer gaps when a cold load or LongRun is still progressing. A pending action calls for a read of its expected result before any retry. Follow a single operation through to its business result or a concrete blocker.
+
+## Status, diagnostics, and version
+
+- Use the first conclusive observation. Call `get_operation_status` for LongRun or the processing dialog in the originating context. Pass the last `observation_id` as `after` with a short `wait_ms`. The wait can return early when the status, message, or processing count changes. Timer ticks leave the observation ID unchanged. If the screen changes, recover the original record context before drawing a conclusion. Slow down observations when the state remains stable. If the user asks for completion, follow the operation until its result or a concrete blocker is known.
+- Verify the expected result when the operation reports completion or a warning. A missing banner can also mean it was dismissed. Re-read the expected record before repeating a command whose outcome is uncertain.
+- Use `read_trace` from the originating screen when the visible validation message is insufficient or the user requests it. Inspect the returned request list, use `request_index` to choose a relevant request, and read stack frames only when useful. Compare time, screen, operation, and symptoms. Use Settings → Trace through an authorized Chrome surface as the general fallback.
+- Use `get_site_info` for build and database version. Pass `source="about"` when the displayed application build is specifically relevant.
+
+## Enable or disable a feature
+
+Open `CS100000` and verify the intended site, the exact feature, and its activation state. Use **Modify**, set or clear the requested checkbox, and inspect dependency or licensing messages and changes to other features before using **Enable** to apply the selected set. If applying would also change a feature outside the user's request, obtain that decision first. Reopen or refresh the form to verify the active state and check the affected workspace or screen when it matters to the task. [Enable/Disable Features](https://beacon.acumatica.com/r/Form-Reference-Guide/Common-Settings-Forms/Enable/Disable-Features)

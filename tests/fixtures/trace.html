@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <title>Acumatica Trace fixture</title>
+    <style>master-grid, details-panel, messages-panel, message-item {display: block}</style>
+</head>
+<body>
+    <master-grid name="trace">
+        <table>
+            <thead><tr><th>Screen ID</th></tr></thead>
+            <tbody><tr class="data-line" selected="true"><td>PM301000</td></tr></tbody>
+        </table>
+    </master-grid>
+    <details-panel>
+        <messages-panel>
+            <message-item>
+                <table>
+                    <tbody>
+                        <tr><td class="record-type"><span class="record-type label-error">Error</span>
+                            <span data-value>12/13/2026 10:00</span></td></tr>
+                        <tr><td class="short-message">Billing was blocked. Authorization: Bearer synthetic-token</td></tr>
+                    </tbody>
+                </table>
+            </message-item>
+        </messages-panel>
+    </details-panel>
+</body>
+</html>
