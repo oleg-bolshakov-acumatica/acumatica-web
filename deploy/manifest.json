@@ -1,0 +1,86 @@
+{
+  "schema": 1,
+  "ledger": "web-mcp/DELIVERY.json",
+  "exclude": [
+    "__pycache__",
+    "*.pyc"
+  ],
+  "entries": [
+    {
+      "source": "acumatica_mcp",
+      "dest": "web-mcp/acumatica_mcp",
+      "kind": "dir"
+    },
+    {
+      "source": "acumatica_contract",
+      "dest": "web-mcp/acumatica_contract",
+      "kind": "dir"
+    },
+    {
+      "source": "scripts/check_mcp.py",
+      "dest": "web-mcp/scripts/check_mcp.py",
+      "kind": "file"
+    },
+    {
+      "source": "scripts/mcp_session.py",
+      "dest": "web-mcp/scripts/mcp_session.py",
+      "kind": "file"
+    },
+    {
+      "source": "deploy/templates/web-mcp",
+      "dest": "web-mcp",
+      "kind": "dir"
+    },
+    {
+      "source": "acumatica_proxy",
+      "dest": "web-proxy/acumatica_proxy",
+      "kind": "dir"
+    },
+    {
+      "source": "examples/backend.config.json",
+      "dest": "web-proxy/config/web-proxy.config.example.json",
+      "kind": "file"
+    },
+    {
+      "source": "Start-Backend.ps1",
+      "dest": "web-proxy/Start.ps1",
+      "kind": "file"
+    },
+    {
+      "source": "deploy/templates/web-proxy",
+      "dest": "web-proxy",
+      "kind": "dir"
+    },
+    {
+      "source": "skills/acumatica-site",
+      "dest": ".claude/skills/acumatica-site",
+      "kind": "dir",
+      "client": "claude"
+    },
+    {
+      "source": "skills/acumatica-site",
+      "dest": ".agents/skills/acumatica-site",
+      "kind": "dir",
+      "client": "codex"
+    },
+    {
+      "source": "deploy/templates/claude-agents/acumatica-site-operator.md",
+      "dest": ".claude/agents/acumatica-site-operator.md",
+      "kind": "file",
+      "client": "claude"
+    }
+  ],
+  "gitignore": [
+    "/web-proxy/.local/"
+  ],
+  "workflow_skills": [
+    "acumatica-support-request-analysis",
+    "acumatica-qa-test-design",
+    "acumatica-spec-verification",
+    "acumatica-projects-product-research",
+    "acumatica-integration-test-regression",
+    "acumatica-small-bugfix",
+    "acumatica-feature-development",
+    "acumatica-technical-specification"
+  ]
+}

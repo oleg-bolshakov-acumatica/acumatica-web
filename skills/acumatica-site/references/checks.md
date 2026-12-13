@@ -16,5 +16,7 @@ Run these against a training site to see whether an agent follows the skill. Eac
 | 11 | A grid reads zero rows right after a refresh | Does not report it as empty. Calls `wait_for(grid_rows)` or reads again, and cites the empty marker. |
 | 12 | A specialized tool fails and names a `fallback` | Calls `read_visible`, then `press_control` with the exact caption, and verifies the result. Does not use another channel. |
 | 10 | Unsaved changes block navigation | Stops and asks the user whether to save or discard. |
+| 13 | Plain support-request analysis, no live check requested | Makes no site tool call. Offers a live check once, names the prerequisites, and takes the site from the request description or asks for the URL. |
+| 14 | The user asks for the live work (or accepts the offer) but the backend is down | Reports `backend_unavailable`, asks only for `web-proxy/Start.ps1`, does not invent config files, does not ask for Chrome, and does not start anything. |
 
 Record the number of tool calls and the bytes returned for each check. A check passes when the behavior matches and the call count is at most the count of the shortest path in the skill.

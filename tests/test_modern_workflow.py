@@ -3,7 +3,7 @@ from pathlib import Path
 from types import SimpleNamespace
 import unittest
 
-from acumatica_contract import OperationError, validate_arguments
+from acumatica_contract import OperationError, json_bytes, validate_arguments
 from acumatica_proxy.grid import Grid
 from acumatica_proxy.modern import Modern
 from acumatica_proxy.training import Training
@@ -399,3 +399,39 @@ class LoginGuardTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["state"], "training_tenant_mismatch")
         self.assertEqual(tab.keyboard, [])
         self.assertEqual(tab.submit_calls, 0)
+
+
+class InlineCredentialTests(unittest.IsolatedAsyncioTestCase):
+    def training(self, **data):
+        tab = FixtureTab()
+        tab.site.update(login_state="login_required", tenant=None)
+
+        async def evaluate(expression):
+            task = expression.rsplit(", ", 1)[-1].rstrip(")").strip('"')
+            return {"state": "ready", "tenants": [], "needs_tenant": False, "point": {"x": task, "y": 0}}
+
+        tab.evaluate = evaluate
+        config = SimpleNamespace(data=data, local_path=Path)
+        return tab, Training(FixtureSites(tab), config)
+
+    async def test_call_level_login_works_without_a_profile_and_is_not_returned(self):
+        tab, training = self.training()
+        result = await training.sign_in_demo(tab.id, username="admin", password="from-the-request")
+        self.assertEqual(result["state"], "signed_in")
+        self.assertEqual(tab.keyboard, [("user", "admin"), ("password", "from-the-request")])
+        self.assertNotIn("from-the-request", json_bytes(result).decode())
+
+    async def test_operator_can_disable_call_level_login(self):
+        tab, training = self.training(inline_credentials=False)
+        with self.assertRaises(OperationError) as error:
+            await training.sign_in_demo(tab.id, username="admin", password="x")
+        self.assertEqual(error.exception.details["code"], "inline_credentials_disabled")
+        self.assertEqual(tab.keyboard, [])
+
+    async def test_login_needs_both_values_and_no_profile(self):
+        tab, training = self.training()
+        for arguments in ({"username": "admin"}, {"password": "x"}, {"username": "a", "password": "b", "profile": "p"}):
+            with self.assertRaises(OperationError) as error:
+                await training.sign_in_demo(tab.id, **arguments)
+            self.assertEqual(error.exception.details["code"], "invalid_arguments")
+        self.assertEqual(tab.keyboard, [])

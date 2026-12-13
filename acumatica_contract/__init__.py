@@ -5,7 +5,7 @@ import re
 
 
 SERVICE = "acumatica-site-mcp"
-VERSION = "0.5.0"
+VERSION = "0.5.1"
 CONTRACT_VERSION = 1
 MAX_MESSAGE = 1024 * 1024
 MAX_CALL_SECONDS = 120
@@ -104,8 +104,9 @@ TOOLS = {
         tool("get_site_info", "Read the Acumatica application build and database version for a tab.",
              {"tab_id": TAB_ID, "refresh": {"type": "boolean", "default": False},
               "source": {**string(5), "enum": ["auto", "about"]}}, ("tab_id",)),
-        tool("sign_in_demo", "Sign in to the verified site and tenant using a backend-local training profile.",
-             {"tab_id": TAB_ID, "profile": string(64), "tenant": string(256)}, ("tab_id",), read_only=False),
+        tool("sign_in_demo", "Sign in to the verified site and tenant on a test stand. Without username and password it uses a backend-local training profile. With username and password (for example from a support request) it signs in to the site already open in the tab. The password is typed into the verified login form only and is never returned or logged.",
+             {"tab_id": TAB_ID, "profile": string(64), "tenant": string(256), "username": string(256),
+              "password": string(4096)}, ("tab_id",), read_only=False),
         tool("find_screen", "Search the signed-in Acumatica shell (the Search box) by ScreenID or by screen caption, for example query='Cost Projection'. A caption search lists the visible menu entries. With open=true the one exact caption match is clicked and its ScreenID is returned in opened_screen_id.",
              {"tab_id": TAB_ID, "screen_id": SCREEN_QUERY, "query": string(128), "open": {"type": "boolean", "default": False}},
              ("tab_id",), read_only=False),

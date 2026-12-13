@@ -9,6 +9,7 @@
   "include_metrics": true,
   "request_log": "normal",
   "default_training_profile": "admin",
+  "inline_credentials": true,
   "training_profiles": {},
   "record_keys": {},
   "action_policy": {"profile": "full", "allow": [], "deny": []},

@@ -16,6 +16,10 @@ class Training:
         profiles = config.data.get("training_profiles", {})
         if not isinstance(profiles, dict) or not isinstance(self.default, str) or not self.default:
             raise ValueError("Configure training_profiles and a default_training_profile name.")
+        # Test stands often come with a login in the request. The operator can switch the call-level path off.
+        self.inline_credentials = config.data.get("inline_credentials", True)
+        if not isinstance(self.inline_credentials, bool):
+            raise ValueError("inline_credentials must be true or false.")
         self.profiles = {}
         for name, profile in profiles.items():
             required = ("base_url", "username", "password_file")
@@ -76,11 +80,30 @@ class Training:
         return {"tab_id": tab.id, "state": state,
                 "action": "Complete or check sign-in and the selected tenant in Chrome, then inspect the same tab."}
 
-    async def sign_in_demo(self, tab_id, profile=None, tenant=None):
-        name = self.default if profile is None else profile
-        settings = self.profiles.get(name)
-        if settings is None:
-            raise OperationError("training_profile_missing", "Configure the named training profile in the backend.")
+    def inline(self, profile, username, password):
+        """Validate a call-level login. Returns True when the call carries one."""
+        if username is None and password is None:
+            return False
+        if not self.inline_credentials:
+            raise OperationError("inline_credentials_disabled",
+                                 "The operator disabled call-level credentials. Use a configured training profile.")
+        if username is None or password is None or profile is not None:
+            raise OperationError("invalid_arguments", "Supply username and password together, without a profile.")
+        if "\n" in password or "\r" in password or "\n" in username or "\r" in username:
+            raise OperationError("invalid_arguments", "The login and password must be single lines.")
+        return True
+
+    async def sign_in_demo(self, tab_id, profile=None, tenant=None, username=None, password=None):
+        inline = self.inline(profile, username, password)
+        if inline:
+            # The site comes from the tab (its address is verified like any other), never from the call.
+            settings = {"base_url": None, "username": username, "tenant": None}
+        else:
+            name = self.default if profile is None else profile
+            settings = self.profiles.get(name)
+            if settings is None:
+                raise OperationError("training_profile_missing", "Configure the named training profile in the "
+                                     "backend, or supply username and password in the call.")
         expected = settings["tenant"]
         if tenant and expected and tenant.strip().casefold() != expected.strip().casefold():
             raise OperationError("training_tenant_mismatch", "The requested tenant differs from the training profile.")
@@ -89,6 +112,11 @@ class Training:
         tab = self.sites.browsers.get_tab(tab_id)
         async with tab.lock:
             site = await self.sites.probe(tab, "", current=True)
+            if inline:
+                if not site:
+                    raise OperationError("training_site_unknown",
+                                         "The tab is not a recognized site yet. Right after open_site the page may still load: call list_sites until the tab shows base_url, then sign in.")
+                base = site["base_url"]
             if site and site["base_url"] != base:
                 raise OperationError("training_site_mismatch", "The tab is outside the configured training site.")
             if site and site["login_state"] == "signed_in":
@@ -105,7 +133,8 @@ class Training:
                 state = await self.select_tenant(tab, base, tenant, initial)
                 if state != "ready":
                     return self.manual(tab, state)
-            password = self.password(settings)
+            if not inline:
+                password = self.password(settings)
             for control, value in (("user", settings["username"]), ("password", password)):
                 observation = await self.observe(tab, base, control)
                 if observation["state"] != "ready":

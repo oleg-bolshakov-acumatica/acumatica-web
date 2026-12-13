@@ -21,6 +21,7 @@ This skill covers how to operate any Acumatica screen economically and safely. I
 10. **Do not conclude from an unsettled page.** Zero rows, an empty field, or an unchanged value right after navigation, an action, or a save can precede the data. A result with `settling`, `rows: null`, `empty_confirmed: false`, or `unknown` is not an answer. Wait with `wait_for` (`grid_rows`, `field_value`, `idle`) or read again, then conclude. Treat a grid as empty only when it shows its empty marker or two reads agree after `wait_for(idle)`.
 11. **Use the fallback before giving up.** When a specialized tool cannot act and its error names a `fallback`, call `read_visible` and `press_control` in the same scope. Both keep the record, policy, and read-only guards.
 12. **Respect the boundary.** If a tool answers `action_not_supported`, `action_restricted`, or is missing and the fallback cannot verify the target and result either, stop and report the gap. Do not look for another browser channel to do the same thing.
+13. **Never start the interactive part on your own.** Call site tools only on an explicit user request or after the user accepts an offer. Never start the backend or Chrome. When a live check would help, offer it as described in [offering](references/offering.md).
 
 ## Where to read more
 
@@ -31,6 +32,7 @@ This skill covers how to operate any Acumatica screen economically and safely. I
 - [When to stop and ask](references/escalation.md)
 - [Localization and rights](references/localization.md)
 - [Navigation patterns](references/navigation.md)
+- [Offering a live check (never start it unasked)](references/offering.md)
 - [Behavior checks for this skill](references/checks.md)
 
 ## Acumatica concepts that apply everywhere
@@ -41,5 +43,5 @@ This skill covers how to operate any Acumatica screen economically and safely. I
 - Form and grid toolbars are separate scopes. A command can sit in the toolbar's More menu. Name the command by its technical name or exact caption.
 - The first load after Chrome starts, after sign-in, or on first use of a tab or selector can be slow. Wait for the next control you need, not for the page.
 - A long-running operation is observed through `get_operation_status`. Its completion banner is evidence. Confirm the business effect in the affected record.
-- Sign-in: `sign_in_demo(tab_id)` with no profile uses the operator's default training profile, and only on the site bound to that profile. SSO, MFA, or a forced password change is manual. Report it and wait.
+- Sign-in: `sign_in_demo(tab_id)` with no profile uses the operator's default training profile, and only on the site bound to that profile. When the task gives a login for a test stand (for example in a support request), open the site first and call `sign_in_demo(tab_id, username=..., password=..., tenant=...)`. Use it only for the stand the task names, never for a production site, and never repeat the password in a reply or a note. SSO, MFA, or a forced password change is manual. Report it and wait.
 - Visible labels depend on localization and user rights. A screen or command can be absent for the signed-in role. Report that instead of working around it.

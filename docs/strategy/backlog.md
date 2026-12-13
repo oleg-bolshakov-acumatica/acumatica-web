@@ -112,3 +112,9 @@ Add a finding with an ID, the level, and a status. Move an item to done only aft
 - A14 was confirmed live: the grid of the released projection showed 0 rows right after the refresh and 6 rows a moment later. The summary now reports such a grid as loading (`rows: null`, `settling`), `wait_for(grid_rows)` waits for a settled grid, and `read_grid` marks `empty_confirmed: false`.
 - A13: `read_visible` and `press_control` were checked in Chrome with the DOM adapter (control listing, caption lookup, no match). The full tool flow needs the backend restart and `/mcp`.
 - In the live check the description of projection `000001` read "MCP review run 2026-12-13 billing", not the text this run saved. Check which record the tab showed before relying on it.
+
+## Run 4: workspace pilot
+
+| # | Layer | Finding | Status |
+| --- | --- | --- | --- |
+| D18 | MCP | A support request supplies a login for a test stand, but `sign_in_demo` accepted only a configured profile. `sign_in_demo` now takes `username` and `password` in the call, for the site open in the tab, with `inline_credentials` as the operator switch. | done in 0.5.1 |

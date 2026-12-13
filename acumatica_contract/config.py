@@ -19,6 +19,9 @@ class Config:
         try:
             with self.path.open("rb") as file:
                 data = decode_json(file.read(65537))
+        except FileNotFoundError as error:
+            raise ValueError("The local configuration file does not exist. Create it from the example "
+                             "file or run the backend start script once; it creates the file.") from error
         except (OSError, ValueError, RecursionError) as error:
             raise ValueError("Cannot read the local JSON configuration.") from error
         if not isinstance(data, dict):

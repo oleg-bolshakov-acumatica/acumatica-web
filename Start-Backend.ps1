@@ -28,16 +28,37 @@ function Write-NewBackendFile {
     }
 }
 
-function Initialize-BackendConfig {
-    param([string] $ProjectRoot)
+function Get-BackendLayout {
+    # Two layouts share this script. In a workspace it is delivered as web-proxy\Start.ps1 and the
+    # facade and contract live in the sibling web-mcp folder. In the development checkout everything
+    # sits next to the script. Only relative locations are used, so no absolute path is configured.
+    param([string] $Root)
 
-    $localDir = Join-Path $ProjectRoot '.local'
+    $contract = Join-Path (Split-Path -Parent $Root) 'web-mcp\acumatica_contract'
+    if ([System.IO.Directory]::Exists($contract)) {
+        return @{
+            LocalDir = Join-Path $Root '.local'
+            Example = Join-Path $Root 'config\web-proxy.config.example.json'
+            PythonPath = @((Join-Path (Split-Path -Parent $Root) 'web-mcp'), $Root)
+        }
+    }
+    return @{
+        LocalDir = Join-Path $Root '.local'
+        Example = Join-Path $Root 'examples\backend.config.json'
+        PythonPath = @($Root)
+    }
+}
+
+function Initialize-BackendConfig {
+    param([hashtable] $Layout)
+
+    $localDir = $Layout.LocalDir
     [void] [System.IO.Directory]::CreateDirectory($localDir)
     $configPath = Join-Path $localDir 'config.json'
     $hasConfig = [System.IO.File]::Exists($configPath)
     $settingsPath = $configPath
     if (-not $hasConfig) {
-        $settingsPath = Join-Path $ProjectRoot 'examples\backend.config.json'
+        $settingsPath = $Layout.Example
     }
     $contents = Get-Content -LiteralPath $settingsPath -Raw -Encoding UTF8
     $settings = ConvertFrom-Json -InputObject $contents
@@ -90,7 +111,7 @@ try {
         return
     }
     if (-not $isAdministrator) {
-        throw 'Start-Backend.ps1 requires an elevated backend window.'
+        throw 'The start script requires an elevated backend window.'
     }
 
     $Host.UI.RawUI.WindowTitle = 'Acumatica Site MCP Backend'
@@ -118,7 +139,9 @@ try {
         throw 'Install Python 3.11 or later and make python.exe or py.exe available to this Windows account.'
     }
 
-    $configPath = Initialize-BackendConfig -ProjectRoot $PSScriptRoot
+    $layout = Get-BackendLayout -Root $PSScriptRoot
+    $env:PYTHONPATH = $layout.PythonPath -join [System.IO.Path]::PathSeparator
+    $configPath = Initialize-BackendConfig -Layout $layout
     # Keep Python attached to this console so closing the window stops the backend.
     & $pythonPath @pythonArguments -m acumatica_proxy --config $configPath
     if ($LASTEXITCODE -ne 0) {
