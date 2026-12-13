@@ -4,7 +4,7 @@ from threading import Event
 from uuid import uuid4
 
 from acumatica_contract import (
-    CONTRACT_VERSION, MAX_MESSAGE, SERVICE, OperationError, decode_json, json_bytes,
+    CATALOG, CONTRACT_VERSION, MAX_MESSAGE, SERVICE, VERSION, OperationError, decode_json, json_bytes,
 )
 from acumatica_contract.config import Config
 
@@ -57,7 +57,13 @@ class BackendClient:
             raise OperationError("invalid_config", str(error)) from error
 
     def _invoke(self, config, request_id, name, args, cancelled):
-        self.request(config, "GET", "/health")
+        health = self.request(config, "GET", "/health")
+        if health.get("catalog") != CATALOG:
+            raise OperationError(
+                "contract_mismatch",
+                f"This MCP server (facade {VERSION}) and the running backend ({health.get('backend_version')}) publish "
+                "different tools. Reconnect the MCP server (for example with /mcp in Claude Code) or restart the agent "
+                "so it loads the current tool list.")
         if cancelled.is_set():
             return None
         body = {"contract_version": CONTRACT_VERSION, "request_id": request_id, "operation": name,

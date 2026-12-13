@@ -24,12 +24,17 @@ def must(result, *states):
     return result
 
 
+def control(screen, item):
+    """A control reference is the result's shared reference plus the control's identity."""
+    return {**screen["ref"], "name": item["name"], "view": item["view"], "container": item["container"]}
+
+
 def field(screen, name):
     matches = [item for item in screen.get("fields", []) if item["name"].casefold() == name.casefold()
                and item["view"].casefold() in ("project", "")]
-    if len(matches) != 1 or "ref" not in matches[0]:
+    if len(matches) != 1 or not screen.get("ref"):
         raise OperationError("project_field_unavailable", f"Inspect the active Project form for {name}.")
-    return matches[0]
+    return {**matches[0], "ref": control(screen, matches[0])}
 
 
 def choose_key(session, tab, target, preferred=None):
@@ -80,10 +85,10 @@ def create_project(session, args):
     if site["login_state"] != "signed_in" and args.profile:
         must(session.tool("sign_in_demo", tab_id=tab, profile=args.profile), "signed_in", "already_signed_in")
     screen = must(session.tool("open_screen", tab_id=tab, screen_id=SCREEN), "ready")
-    if screen["base_url"] != base or args.tenant is not None and screen["context"].get("tenant") != args.tenant:
+    if args.tenant is not None and screen["context"].get("tenant") != args.tenant:
         raise OperationError("project_tenant_mismatch", "The Modern UI must display the selected test tenant.")
-    new = must(session.tool("new_record", tab_id=tab), "new_record")
-    tab = new["tab_id"]
+    tab = must(session.tool("new_record", tab_id=tab), "new_record")["tab_id"]
+    new = inspect(session, tab)
     project_code = field(new, "ContractCD")
     if project_code["editable"] and (args.project_id or project_code["value"] in ("", None)):
         project_id = args.project_id or ("MCP" + secrets.token_hex(4).upper())[:project_code["max_length"]]
@@ -112,19 +117,19 @@ def create_project(session, args):
         raise OperationError("project_key_unverified", "Read the generated project key in Chrome before another save.",
                              "unknown")
     print(json.dumps({"state": "save_observed", "record": record, "template": template_id}), flush=True)
-    returned = must(session.tool("open_screen", tab_id=tab, screen_id=SCREEN, refresh=True), "ready")
+    returned = must(session.tool("open_screen", tab_id=tab, screen_id=SCREEN, refresh=True, detail="full"), "ready")
     if not matching_record(returned["record_ref"], record) and returned.get("screen_kind") == "grid":
         project_id = next(iter(record["key"].values()))
         grids = [item for item in returned["grids"] if item["name"] in ("Results", "grid", "gridResults")]
         if not grids and len(returned["grids"]) == 1:
             grids = returned["grids"]
         if len(grids) == 1:
-            grid = grids[0]["ref"]
+            grid = control(returned, grids[0])
             must(session.tool("filter_grid", tab_id=tab, grid_ref=grid,
                               filter={"operator": "contains", "value": project_id}), "filtered")
             rows = session.tool("read_grid", tab_id=tab, grid_ref=grid, limit=25)
-            id_columns = [column["name"] for column in rows["columns"]
-                          if column["name"].replace("__", ".").rsplit(".", 1)[-1].casefold() == "contractcd"]
+            id_columns = [column for column in rows["columns"]
+                          if column.replace("__", ".").rsplit(".", 1)[-1].casefold() == "contractcd"]
             if len(id_columns) == 1:
                 returned = session.tool("open_record", tab_id=tab, grid_ref=grid, key={id_columns[0]: project_id})
     if (not matching_record(returned.get("record_ref"), record) or field(returned, "Description")["value"] != marker or

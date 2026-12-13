@@ -8,6 +8,7 @@ from urllib.parse import urlsplit
 
 from acumatica_contract import OperationError, json_bytes
 from . import metrics
+from .modern import compact
 from .shell import open_settings_item, wait_for
 from .sites import origin_for, parse_url
 
@@ -144,6 +145,25 @@ class Diagnostics:
                 return await wait_for(read, lambda data: data["observation_id"] != observed, remaining) or last
         except TimeoutError:
             return last
+
+    async def diagnose_screen(self, tab_id, include_trace=False, trace_limit=8):
+        """Evidence for a screen problem: context, errors, dialog, operation state, versions, and optional Trace."""
+        screen = await self.ui.inspect_screen(tab_id, {"kind": "actions", "limit": 1})
+        output = {"tab_id": tab_id, "state": "diagnosed", "screen": compact(screen),
+                  "errors": screen.get("errors", []), "dialog_detail": screen.get("dialog_detail")}
+        sections = {"operation": lambda: self.get_operation_status(tab_id),
+                    "versions": lambda: self.ui.sites.get_site_info(tab_id)}
+        if include_trace:
+            sections["trace"] = lambda: self.read_trace(tab_id, limit=trace_limit)
+        for name, call in sections.items():
+            try:
+                output[name] = await call()
+            except OperationError as error:
+                output[name] = {"state": error.details["code"]}
+        if isinstance(output.get("operation"), dict):
+            for noise in ("tab_id", "checked_at", "correlation"):
+                output["operation"].pop(noise, None)
+        return output
 
     async def trace_sample(self, tab, base, origin, **options):
         args = {"base": base, **options}

@@ -6,12 +6,11 @@
   "discover_standard_chrome": false,
   "managed_profile": "chrome",
   "allow_chrome_save_prompts": false,
-  "include_metrics": false,
+  "include_metrics": true,
   "request_log": "normal",
   "default_training_profile": "admin",
   "training_profiles": {},
-  "record_keys": {
-    "PM301000": ["Project.ContractCD"]
-  },
+  "record_keys": {},
+  "action_policy": {"profile": "full", "allow": [], "deny": []},
   "site_base_urls": []
 }

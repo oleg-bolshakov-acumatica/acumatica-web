@@ -6,11 +6,16 @@ from acumatica_contract.config import Config, parse_config
 
 from .browser import Browsers
 from .diagnostics import Diagnostics
+from .evidence import Evidence
 from .grid import Grid
 from .modern import Modern
 from .server import Application, LocalServer, REQUESTS
 from .sites import Sites
 from .training import Training
+
+
+async def _async(value):
+    return value
 
 
 async def run(path):
@@ -36,10 +41,16 @@ async def run(path):
                   "read_grid": grids.read_grid, "filter_grid": grids.filter_grid, "open_record": grids.open_record,
                   "set_grid_cell": grids.set_grid_cell,
                   "new_record": modern.new_record, "set_field": modern.set_field, "open_lookup": modern.open_lookup,
-                  "select_lookup": modern.select_lookup, "save_record": modern.save_record}
+                  "select_lookup": modern.select_lookup, "save_record": modern.save_record,
+                  "wait_for": modern.wait_for, "diagnose_screen": diagnostics.diagnose_screen,
+                  "read_record": grids.read_record, "set_tab_mode": modern.set_tab_mode,
+                  "read_visible": modern.read_visible, "press_control": modern.press_control}
+    evidence = Evidence()
+    operations["get_evidence"] = lambda tab_id=None, limit=30: _async(evidence.read(tab_id, limit))
     if type(config.data.get("include_metrics", False)) is not bool:
         raise ValueError("include_metrics must be a boolean.")
-    application = Application(operations, browsers.status, include_metrics=config.data.get("include_metrics", False))
+    application = Application(operations, browsers.status, include_metrics=config.data.get("include_metrics", False),
+                              evidence=evidence)
     with LocalServer(config.port, config.token(), application, asyncio.get_running_loop()) as server:
         print(f"Acumatica Site MCP backend listening on 127.0.0.1:{config.port}", file=sys.stderr, flush=True)
         try:

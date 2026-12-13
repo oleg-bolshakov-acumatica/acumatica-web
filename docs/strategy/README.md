@@ -2,7 +2,7 @@
 
 Make routine Acumatica Modern UI interactions predictable enough for the agent to request once, receive concise evidence, and continue. Keep the two-process design. The sandboxed Codex and Claude Code clients use the shared MCP contract. The independent Python backend owns Chrome, the browser session, and all Chrome DevTools Protocol input. Keep Windows, Python 3.11+ with its standard library, installed Chrome, and the project's shipped DOM helpers as the runtime baseline.
 
-This strategy follows the initial delivery. Tool names and result shapes below are proposals. Review changes to the tool catalog and action scope against the [project contract](../../AGENTS.md) before publishing them.
+Read the [concept](concept.md) first: it defines what belongs to the MCP server, the base skills, and applied skills, and what the toolkit must never contain. This strategy follows the initial delivery. Tool names and result shapes below are proposals. Review changes to the tool catalog and action scope against the [project contract](../../AGENTS.md) before publishing them.
 
 ## What goes where
 

@@ -175,8 +175,9 @@
         const query = linked && inside(linked) ? Array.from(linked.searchParams).find(([key]) => key.toLowerCase() === "screenid")?.[1] : null;
         const label = text(el).slice(0, 256);
         const prefix = label.match(/^([A-Z]{2}[A-Z0-9]{6})\s+[–-]\s+/i);
-        const code = el.getAttribute("data-screen-id") || el.getAttribute("data-screenid") || query || prefix?.[1];
+        const path = linked && inside(linked) ? linked.pathname.match(/(?:^|\/)([A-Za-z]{2}\d{4}[A-Za-z0-9]{2})(?:\.aspx)?$/)?.[1] : null;
+        const code = el.getAttribute("data-screen-id") || el.getAttribute("data-screenid") || query || path || prefix?.[1];
         return {screen_id: /^[A-Z]{2}[A-Z0-9]{6}$/i.test(code || "") ? code.toUpperCase() : null,
-            caption: prefix ? label.slice(prefix[0].length) : label};
+            caption: prefix ? label.slice(prefix[0].length) : label, point: options.want_point ? point(el) : null};
     }), truncated: links.length > 12};
 })

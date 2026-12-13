@@ -4,7 +4,8 @@ import re
 
 from acumatica_contract import FILTER_OPERATORS, OperationError, json_bytes
 
-from .modern import identity
+from acumatica_contract import REFERENCE_DEFAULTS
+from .modern import compact, field_key, identity
 
 
 FILTER_LABELS = {
@@ -44,25 +45,31 @@ class Grid:
         self.ui.require_ready(before)
         return base, before, self.ui.guard_reference(tab, base, before, ref)
 
-    async def set_grid_cell(self, tab_id, grid_ref, key, column, value):
+    async def set_grid_cell(self, tab_id, grid_ref, column, value, key=None, row_index=None):
+        self.ui.require_write(tab_id)
         if type(value) is bool:
             raise OperationError("unsupported_grid_editor", "Use a text, date, or numeric grid cell.")
         expected = "" if value is None else str(value).strip()
         tab = self.ui.tab(tab_id)
         async with tab.lock:
             base, before, guard = await self.observed(tab, grid_ref)
+            row = {"key": key or {}, "rowIndex": row_index}
 
             async def read(observe_only=False):
-                return await self.ui.read(tab, base, "grid_cell", ref=grid_ref, key=key, column=column,
-                                          observe_only=observe_only, **guard)
+                return await self.ui.read(tab, base, "grid_cell", ref=grid_ref, column=column,
+                                          observe_only=observe_only, **row, **guard)
 
             target = await read()
             self.ui.require_ready(target)
             if target.get("matches") != 1 or not target.get("column"):
-                raise OperationError("grid_cell_unresolved", "Locate the exact key and column using read_grid or filter_grid.",
+                raise OperationError("grid_cell_unresolved", "Locate the exact row and column using read_grid or filter_grid.",
                                      coverage="rendered_rows")
-            if target["column"] in key:
+            if target["column"] in (key or {}):
                 raise OperationError("grid_key_edit_unsupported", "Use a field outside the row key for this grid edit.")
+            if row_index is None and target.get("row_index") is not None:
+                # The edit can change the cell that identifies the row. Re-read the same row by its index.
+                row = {"key": {}, "rowIndex": target["row_index"]}
+            previous_row = target.get("row_values") or {}
             if target.get("value") == expected:
                 return {"tab_id": tab_id, "state": "unchanged", "value": expected}
             if not target.get("edit_point") and not target.get("cell_point"):
@@ -93,8 +100,12 @@ class Grid:
             if settled and result and result.get("state") == "ready" and not result.get("dialog") and matches_cell(
                     result.get("value"), expected, editor):
                 tab.observed_dirty = before.get("record_ref")
+                changed = {name: {"previous": previous_row.get(name), "value": value}
+                           for name, value in (result.get("row_values") or {}).items()
+                           if previous_row.get(name) != value}
                 return {"tab_id": tab_id, "state": "updated", "record_ref": before.get("record_ref"),
-                        "column": result["column"], "value": result["value"]}
+                        "row_index": result.get("row_index"), "column": result["column"], "value": result["value"],
+                        "changed_cells": changed}
             if result and result.get("dialog"):
                 output["dialog"] = result["dialog"]
             return output
@@ -115,13 +126,19 @@ class Grid:
         def loaded(data):
             return not data["busy"] and not tab.network
 
+        def confirmed(data):
+            # Zero rows without the grid's empty marker can be a grid that has not rendered yet.
+            return loaded(data) and bool(data["rows"] or data["empty"])
+
         result = await sample()
-        if loaded(result):
+        if confirmed(result):
             return result
-        result, settled = await self.ui.wait(sample, loaded, seconds=2, phase="grid_ready_ms")
-        if not settled:
-            raise OperationError("grid_loading", "The grid is still loading. Check the same grid again.")
-        return result
+        result, settled = await self.ui.wait(sample, confirmed, seconds=2, phase="grid_ready_ms")
+        if settled:
+            return result
+        if result and loaded(result):
+            return {**result, "unconfirmed_empty": True}
+        raise OperationError("grid_loading", "The grid is still loading. Check the same grid again.")
 
     @staticmethod
     def filter_key(ref):
@@ -156,11 +173,15 @@ class Grid:
         )
         return result if settled else None
 
-    async def read_grid(self, tab_id, grid_ref, limit):
+    async def read_grid(self, tab_id, grid_ref, limit, columns=None, details=False):
         tab = self.ui.tab(tab_id)
         async with tab.lock:
             base, _, guard = await self.observed(tab, grid_ref)
             data = await self.read_ready(tab, base, grid_ref, guard, limit)
+            known = {column["name"] for column in data["columns"]}
+            if columns and not set(columns) <= known:
+                raise OperationError("unknown_grid_column", "Use the grid's technical column names.",
+                                     candidates=sorted(known)[:40])
             first = data
             rows, seen, size = [], set(), 0
             reason = None
@@ -199,9 +220,75 @@ class Grid:
                 coverage = "rendered_rows"
             if coverage != "requested_range" and reason is None:
                 reason = "end_of_grid" if data.get("empty") or data["total"] == len(rows) else "rendered_range"
-            return {"tab_id": tab.id, "grid_ref": grid_ref, "columns": first["columns"], "rows": rows,
-                    "coverage": coverage, "requested_limit": limit, "total_rows": first["total"],
-                    "current_filter": self.observed_filters(tab, grid_ref, first), "coverage_reason": reason}
+            shown = [column for column in first["columns"] if not columns or column["name"] in columns]
+            rows = [self.shape_row(row, columns) for row in rows]
+            output = {"tab_id": tab.id, "columns": shown if details else [column["name"] for column in shown],
+                      "rows": rows, "coverage": coverage, "requested_limit": limit, "total_rows": first["total"],
+                      "current_filter": self.observed_filters(tab, grid_ref, first), "coverage_reason": reason}
+            if first.get("unconfirmed_empty"):
+                output.update(empty_confirmed=False, coverage_reason="not_confirmed_empty",
+                              hint="No rows and no empty marker. The grid may not have rendered. Use "
+                                   "wait_for(grid_rows) or read again before concluding it is empty.")
+            return output
+
+    @staticmethod
+    def shape_row(row, columns):
+        """Keep the row index, the selected cells, and the rendered key only when the grid provides one."""
+        values = {name: value for name, value in row["values"].items() if not columns or name in columns}
+        return {"index": row["index"], "values": values,
+                **({"rendered_key": row["rendered_key"]} if row.get("rendered_key") else {})}
+
+    @staticmethod
+    def field_values(fields):
+        """Map field names to values. A name used in more than one view is prefixed with its view."""
+        counts = {}
+        for field in fields:
+            counts[field["name"]] = counts.get(field["name"], 0) + 1
+        return {(field["view"] + "." if counts[field["name"]] > 1 and field["view"] else "") + (
+            field["name"] or field["label"]): field["value"] for field in fields if field["value"] not in ("", None)}
+
+    async def section(self, tab_id, snapshot, known, grid_limit):
+        """Fields and bounded grid rows of the active screen tab that the header does not already show."""
+        fields = [field for field in snapshot["fields"] if field_key(field) not in known["fields"]]
+        grids = [grid for grid in snapshot["grids"] if (grid["name"], grid["container"]) not in known["grids"]]
+        output = {"fields": self.field_values(fields), "grids": []}
+        for grid in grids[:6]:
+            reference = {**snapshot["ref"], "name": grid["name"], "view": grid["view"], "container": grid["container"]}
+            try:
+                data = await self.read_grid(tab_id, {**REFERENCE_DEFAULTS, **reference}, grid_limit)
+            except OperationError as error:
+                output["grids"].append({"name": grid["name"], "state": error.details["code"]})
+                continue
+            output["grids"].append({"name": grid["name"], "label": grid["label"], "columns": data["columns"],
+                                    "rows": data["rows"], "total_rows": data["total_rows"],
+                                    "coverage": data["coverage"]})
+        known["fields"] |= {field_key(field) for field in fields}
+        known["grids"] |= {(grid["name"], grid["container"]) for grid in grids}
+        return output
+
+    async def read_record(self, tab_id, tabs=(), grid_limit=10):
+        """Header values plus the fields and grid rows of the requested screen tabs, in one call."""
+        first = await self.ui.inspect_screen(tab_id)
+        self.ui.require_ready(first)
+        if not first.get("ref"):
+            raise OperationError("screen_unavailable", "Open a screen with fields before reading a record.")
+        known = {"fields": set(), "grids": set()}
+        output = {"tab_id": tab_id, "state": "read", "screen": compact(first),
+                  "header": await self.section(tab_id, first, known, grid_limit), "tabs": {}}
+        for name in tabs:
+            try:
+                selected = await self.ui.select_tab(tab_id, first["screen_id"], name)
+                if selected["state"] not in ("selected", "unchanged"):
+                    output["tabs"][name] = {"state": selected["state"]}
+                    continue
+                snapshot = await self.ui.inspect_screen(tab_id)
+                if snapshot.get("ref") != first["ref"]:
+                    output["tabs"][name] = {"state": "record_context_changed"}
+                    break
+                output["tabs"][name] = await self.section(tab_id, snapshot, known, grid_limit)
+            except OperationError as error:
+                output["tabs"][name] = {"state": error.details["code"]}
+        return output
 
     async def set_condition(self, tab, base, token, labels):
         target = await self.ui.read(tab, base, "filter_condition", token=token)
@@ -323,7 +410,7 @@ class Grid:
                     def loaded(data):
                         screen = data.get("screen_id")
                         return (screen and data["state"] == "ready" and not data["busy"] and
-                                (screen not in self.ui.keys or self.ui.record_key(data)))
+                                (not self.ui.key_fields(data) or self.ui.record_key(data)))
 
                     remaining = max(0, deadline - asyncio.get_running_loop().time())
                     _, settled = await self.ui.wait(lambda: self.ui.read(candidate, base, "screen_state"),
@@ -349,14 +436,16 @@ class Grid:
     def record_result(screen, key):
         if screen["state"] != "ready":
             return screen
-        aliases = {"arrefnbr": "refnbr", "ardoctype": "doctype"} if screen.get("screen_id") == "AR301000" else {}
-
         def normalize(name):
-            normalized = re.split(r"__|\.", name)[-1].casefold()
-            return aliases.get(normalized, normalized)
+            return re.split(r"__|\.", name)[-1].casefold()
+
+        def same(left, right):
+            # A rendered key can carry a module prefix, for example "XRefNbr" for "RefNbr".
+            shorter, longer = sorted((left, right), key=len)
+            return left == right or (len(shorter) >= 4 and longer.endswith(shorter))
+
         observed = {normalize(name): value for name, value in screen.get("record", {}).items()}
         requested = {normalize(name): value for name, value in key.items()}
-        verified = bool(set(requested) & set(observed)) and all(
-            requested[name] == observed[name] for name in requested.keys() & observed.keys()
-        )
+        pairs = [(name, other) for name in requested for other in observed if same(name, other)]
+        verified = bool(pairs) and all(requested[name] == observed[other] for name, other in pairs)
         return {**screen, "state": "opened" if verified else "record_context_unverified", "requested_key": key}

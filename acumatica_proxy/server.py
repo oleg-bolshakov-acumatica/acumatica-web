@@ -9,19 +9,27 @@ from threading import BoundedSemaphore
 from time import perf_counter
 
 from acumatica_contract import (
-    CONTRACT_VERSION, MAX_CALL_SECONDS, MAX_MESSAGE, VERSION, OperationError,
+    CATALOG, CONTRACT_VERSION, MAX_CALL_SECONDS, MAX_MESSAGE, VERSION, OperationError,
     decode_json, envelope, json_bytes, validate_arguments,
 )
 from . import metrics
+from .budget import fit
+from .evidence import Evidence
 
 
+# Failure codes of the specialized tools and the general fallback that can still act in the same scope.
+FALLBACKS = {code: "read_visible, then press_control" for code in (
+    "control_unavailable", "action_not_supported", "unsupported_editor", "field_option_unresolved",
+    "grid_cell_unresolved", "unsupported_grid_editor", "grid_cell_unavailable", "filter_control_unavailable",
+    "filter_operator_unavailable", "lookup_unavailable", "lookup_key_unconfirmed")}
 REQUEST_ID = re.compile(r"[0-9a-f]{32}")
 STATUS_CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
 REQUESTS = logging.getLogger("acumatica_proxy.requests")
 
 
 class Application:
-    def __init__(self, operations, status, *, include_metrics=False):
+    def __init__(self, operations, status, *, include_metrics=False, evidence=None):
+        self.evidence = evidence if evidence is not None else Evidence()
         self.operations = operations
         self.status = status
         self.running = {}
@@ -47,6 +55,9 @@ class Application:
             return envelope(request_id=request_id, error=OperationError(
                 "duplicate_request", "This call is already active.").details)
         self.running[request_id] = asyncio.current_task()
+        args = dict(args)
+        budget = args.pop("max_bytes", None)
+        call = dict(args)
         sample = {"cdp_calls": 0, "cdp_wait_ms": 0, "version_probes": 0}
         collect_metrics = self.include_metrics or REQUESTS.isEnabledFor(logging.DEBUG)
         token = metrics.current.set(sample if collect_metrics else None)
@@ -54,6 +65,10 @@ class Application:
         try:
             async with asyncio.timeout(timeout):
                 result = await self.operations[name](**args)
+            if budget:
+                result, _ = fit(result, budget)
+            if name != "get_evidence":
+                self.evidence.record(name, call, result)
             if collect_metrics:
                 metrics.elapsed("backend_ms", start)
                 sample["result_bytes"] = len(json_bytes(result))
@@ -61,11 +76,16 @@ class Application:
                 result = {**result, "metrics": {key: round(value, 3) for key, value in sample.items()}}
             return envelope(request_id=request_id, result=result)
         except OperationError as error:
-            return envelope(request_id=request_id, error=error.details)
+            details = error.details
+            if details["code"] in FALLBACKS and name not in ("press_control", "read_visible"):
+                details = {**details, "fallback": FALLBACKS[details["code"]]}
+            self.evidence.record(name, call, details)
+            return envelope(request_id=request_id, error=details)
         except (TimeoutError, asyncio.CancelledError) as error:
             code = "timeout" if isinstance(error, TimeoutError) else "cancelled"
-            return envelope(request_id=request_id, error=OperationError(
-                code, "The call ended before the operation returned.", "unknown").details)
+            details = OperationError(code, "The call ended before the operation returned.", "unknown").details
+            self.evidence.record(name, call, details)
+            return envelope(request_id=request_id, error=details)
         finally:
             if REQUESTS.isEnabledFor(logging.DEBUG):
                 REQUESTS.debug("request timings tool=%s id=%s cdp_calls=%d cdp_ms=%.1f ui_ms=%.1f",
@@ -75,7 +95,7 @@ class Application:
             self.running.pop(request_id, None)
 
     async def get_status(self):
-        return envelope(backend_version=VERSION, chrome=self.status())
+        return envelope(backend_version=VERSION, catalog=CATALOG, chrome=self.status())
 
 
 class LocalServer(ThreadingHTTPServer):
@@ -181,7 +201,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self.authenticate():
             return
         if self.path == "/health":
-            self.send_json(200, envelope(status="ok", backend_version=VERSION))
+            self.send_json(200, envelope(status="ok", backend_version=VERSION, catalog=CATALOG))
         elif self.path == "/status":
             self.execute(self.server.app.get_status(), 3)
         else:

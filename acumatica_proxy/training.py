@@ -120,8 +120,10 @@ class Training:
                 return self.manual(tab, "training_tenant_unverified")
             await tab.click(submit["point"])
 
-            deadline = asyncio.get_running_loop().time() + 24
-            while asyncio.get_running_loop().time() < deadline:
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + 24
+            manual_since = {}
+            while loop.time() < deadline:
                 if tab.dialog:
                     return self.manual(tab, "manual_sign_in")
                 try:
@@ -135,7 +137,12 @@ class Training:
                     observed = await self.observe(tab, base)
                     state = observed["state"]
                     if state in ("external_sign_in", "manual_sign_in"):
-                        return self.manual(tab, state)
+                        # The page can pass through such a state while the login completes. Report it only if it stays.
+                        started = manual_since.setdefault(state, loop.time())
+                        if loop.time() - started >= 3:
+                            return self.manual(tab, state)
+                    else:
+                        manual_since.clear()
                     if observed.get("rejection") and not submit.get("rejection"):
                         return self.manual(tab, "sign_in_rejected")
                 except OperationError as error:

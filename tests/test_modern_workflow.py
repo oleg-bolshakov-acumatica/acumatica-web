@@ -197,12 +197,18 @@ class FixtureModern(Modern):
         return common
 
 
+def control(snapshot, item):
+    """A control reference is the result's shared reference plus the control's identity."""
+    return {**snapshot["ref"], "name": item["name"], "view": item["view"], "container": item["container"]}
+
+
 class ModernWorkflowTests(unittest.TestCase):
     def setUp(self):
         self.runner = asyncio.Runner()
         self.addCleanup(self.runner.close)
         self.tab = FixtureTab()
-        self.ui = FixtureModern(FixtureSites(self.tab), SimpleNamespace(data={}))
+        self.ui = FixtureModern(FixtureSites(self.tab), SimpleNamespace(
+            data={"record_keys": {"PM301000": ["Project.ContractCD"]}}))
         self.grids = Grid(self.ui)
         self.operations = {"get_site_info": self.get_site_info}
         self.operations.update({name: getattr(self.ui, name) for name in (
@@ -238,43 +244,48 @@ class ModernWorkflowTests(unittest.TestCase):
         self.assertEqual(self.tab.saved_count, 0)
 
     def test_lookup_rejects_duplicate_exact_key(self):
-        new = self.tool("new_record", tab_id=self.tab.id)
+        self.tool("new_record", tab_id=self.tab.id)
+        new = self.tool("inspect_screen", tab_id=self.tab.id)
         template = next(item for item in new["fields"] if item["name"] == "TemplateID")
         self.tab.duplicate = True
         with self.assertRaises(OperationError) as error:
-            self.tool("select_lookup", tab_id=self.tab.id, field_ref=template["ref"], key="STANDARD")
+            self.tool("select_lookup", tab_id=self.tab.id, field_ref=control(new, template), key="STANDARD")
         self.assertEqual(error.exception.details["code"], "ambiguous_lookup_key")
         self.assertEqual(self.tab.record["template"], "")
 
     def test_waits_for_cold_lookup_rows_before_searching(self):
-        new = self.tool("new_record", tab_id=self.tab.id)
+        self.tool("new_record", tab_id=self.tab.id)
+        new = self.tool("inspect_screen", tab_id=self.tab.id)
         template = next(item for item in new["fields"] if item["name"] == "TemplateID")
         self.tab.lookup_reads_before_rows = 3
-        result = self.tool("select_lookup", tab_id=self.tab.id, field_ref=template["ref"], key="STANDARD")
+        result = self.tool("select_lookup", tab_id=self.tab.id, field_ref=control(new, template), key="STANDARD")
         self.assertEqual(result["state"], "updated")
         self.assertEqual(self.tab.lookup_search, "")
 
     def test_waits_for_exact_lookup_row_when_the_search_box_is_not_yet_hit_testable(self):
-        new = self.tool("new_record", tab_id=self.tab.id)
+        self.tool("new_record", tab_id=self.tab.id)
+        new = self.tool("inspect_screen", tab_id=self.tab.id)
         template = next(item for item in new["fields"] if item["name"] == "TemplateID")
         self.tab.lookup_reads_before_controls = 3
-        result = self.tool("select_lookup", tab_id=self.tab.id, field_ref=template["ref"], key="STANDARD")
+        result = self.tool("select_lookup", tab_id=self.tab.id, field_ref=control(new, template), key="STANDARD")
         self.assertEqual(result["state"], "updated")
         self.assertEqual(self.tab.lookup_search, "")
 
     def test_searches_in_the_open_selector_for_an_unrendered_key(self):
-        new = self.tool("new_record", tab_id=self.tab.id)
+        self.tool("new_record", tab_id=self.tab.id)
+        new = self.tool("inspect_screen", tab_id=self.tab.id)
         template = next(item for item in new["fields"] if item["name"] == "TemplateID")
         self.tab.lookup_requires_search = True
-        result = self.tool("select_lookup", tab_id=self.tab.id, field_ref=template["ref"], key="STANDARD")
+        result = self.tool("select_lookup", tab_id=self.tab.id, field_ref=control(new, template), key="STANDARD")
         self.assertEqual(result["state"], "updated")
         self.assertEqual(self.tab.lookup_search, "STANDARD")
 
     def test_selector_reports_a_completed_empty_search(self):
-        new = self.tool("new_record", tab_id=self.tab.id)
+        self.tool("new_record", tab_id=self.tab.id)
+        new = self.tool("inspect_screen", tab_id=self.tab.id)
         template = next(item for item in new["fields"] if item["name"] == "TemplateID")
         with self.assertRaises(OperationError) as error:
-            self.tool("select_lookup", tab_id=self.tab.id, field_ref=template["ref"], key="MISSING")
+            self.tool("select_lookup", tab_id=self.tab.id, field_ref=control(new, template), key="MISSING")
         self.assertEqual(error.exception.details["code"], "lookup_key_not_found")
         self.assertTrue(self.tab.in_lookup)
         self.assertEqual(self.tab.record["template"], "")
@@ -326,7 +337,7 @@ class ModernWorkflowTests(unittest.TestCase):
     def test_grid_can_report_empty_results_and_open_a_business_key(self):
         self.tab.stored["ONE"] = {"id": "ONE", "description": "Sample", "template": "STANDARD", "billing": "On Demand"}
         snapshot = self.tool("inspect_screen", tab_id=self.tab.id)
-        ref = snapshot["grids"][0]["ref"]
+        ref = control(snapshot, snapshot["grids"][0])
         result = self.tool("filter_grid", tab_id=self.tab.id, grid_ref=ref,
                            filter={"operator": "contains", "value": "missing"})
         self.assertTrue(result["empty"])
@@ -341,7 +352,7 @@ class ModernWorkflowTests(unittest.TestCase):
         self.tab.stored["ONE"] = {"id": "ONE", "description": "Sample", "template": "", "billing": ""}
         self.tab.grid_reads_before_rows = 2
         snapshot = self.tool("inspect_screen", tab_id=self.tab.id)
-        rows = self.tool("read_grid", tab_id=self.tab.id, grid_ref=snapshot["grids"][0]["ref"], limit=1)
+        rows = self.tool("read_grid", tab_id=self.tab.id, grid_ref=control(snapshot, snapshot["grids"][0]), limit=1)
         self.assertEqual(rows["coverage"], "requested_range")
         self.assertEqual(rows["rows"][0]["rendered_key"], "ONE")
 

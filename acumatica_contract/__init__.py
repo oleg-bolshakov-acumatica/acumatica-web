@@ -1,10 +1,11 @@
+import hashlib
 import json
 import math
 import re
 
 
 SERVICE = "acumatica-site-mcp"
-VERSION = "0.2.2"
+VERSION = "0.5.0"
 CONTRACT_VERSION = 1
 MAX_MESSAGE = 1024 * 1024
 MAX_CALL_SECONDS = 120
@@ -45,6 +46,14 @@ def string(limit, minimum=1):
     return {"type": "string", "minLength": minimum, "maxLength": limit}
 
 
+def array(items, limit):
+    return {"type": "array", "items": items, "maxItems": limit}
+
+
+def integer(minimum, maximum):
+    return {"type": "integer", "minimum": minimum, "maximum": maximum}
+
+
 TAB_ID = string(128)
 SCREEN_ID = {**string(8), "pattern": r"^[A-Za-z]{2}[0-9]{4}[A-Za-z0-9]{2}$"}
 SCREEN_QUERY = {**string(11), "pattern": r"^[A-Za-z]{2}(?:[0-9]{4}[A-Za-z0-9]{2}|\.[0-9]{2}\.[0-9]{2}\.[A-Za-z0-9]{2})$"}
@@ -56,7 +65,8 @@ CONTROL = object_schema({
     "tab_id": TAB_ID, "base_url": BASE_URL, "screen_id": SCREEN_ID,
     "name": LABEL, "view": LABEL, "container": LABEL, "label": LABEL, "role": LABEL,
     "record_key": KEY, "draft_id": TAB_ID,
-}, ("tab_id", "base_url", "screen_id", "name", "view", "container", "label", "role"))
+}, ("tab_id", "screen_id"))
+REFERENCE_DEFAULTS = {"name": "", "view": "", "container": "", "label": "", "role": ""}
 RECORD = object_schema({
     "tab_id": TAB_ID, "base_url": BASE_URL, "screen_id": SCREEN_ID,
     "tenant": {"anyOf": [string(256), {"type": "null"}]}, "company": {"anyOf": [string(256), {"type": "null"}]},
@@ -68,6 +78,13 @@ FILTER_OPERATORS = {
     "ends_with": "LLIKE", "greater_than": "GT", "greater_or_equal": "GE",
     "less_than": "LT", "less_or_equal": "LE",
 }
+# Optional cap on the size of a read result. The backend shrinks lists and marks the result as truncated.
+BUDGET = {"max_bytes": integer(1000, 200000)}
+WAIT_CONDITION = object_schema({
+    "kind": {**string(16), "enum": ["field_value", "dialog_open", "dialog_closed", "grid_rows", "idle"]},
+    "field": string(256), "value": VALUE, "name": string(256), "container": string(256),
+    "at_least": integer(0, 100000), "equals": integer(0, 100000),
+}, ("kind",))
 GRID_FILTER = object_schema({"column": string(256), "value": VALUE,
                             "operator": {**string(24), "enum": list(FILTER_OPERATORS)}},
                             ("operator", "value"))
@@ -89,44 +106,49 @@ TOOLS = {
               "source": {**string(5), "enum": ["auto", "about"]}}, ("tab_id",)),
         tool("sign_in_demo", "Sign in to the verified site and tenant using a backend-local training profile.",
              {"tab_id": TAB_ID, "profile": string(64), "tenant": string(256)}, ("tab_id",), read_only=False),
-        tool("find_screen", "Search the signed-in Acumatica shell for a ScreenID without opening a record.",
-             {"tab_id": TAB_ID, "screen_id": SCREEN_QUERY}, ("tab_id", "screen_id"), read_only=False),
+        tool("find_screen", "Search the signed-in Acumatica shell (the Search box) by ScreenID or by screen caption, for example query='Cost Projection'. A caption search lists the visible menu entries. With open=true the one exact caption match is clicked and its ScreenID is returned in opened_screen_id.",
+             {"tab_id": TAB_ID, "screen_id": SCREEN_QUERY, "query": string(128), "open": {"type": "boolean", "default": False}},
+             ("tab_id",), read_only=False),
         tool("get_screen_help", "Open contextual Help for the current screen and list its sections. Supply a visible topic title to open it or close to dismiss inline Help.",
              {"tab_id": TAB_ID, "topic": string(256), "wait_ms": {"type": "integer", "minimum": 0, "maximum": 10000},
               "close": {"type": "boolean"}}, ("tab_id",), read_only=False),
-        tool("open_screen", "Open a Modern UI screen by ScreenID.",
-             {"tab_id": TAB_ID, "screen_id": SCREEN_ID, "refresh": {"type": "boolean", "default": False}},
+        tool("open_screen", "Open a Modern UI screen by ScreenID. The result is a compact summary with a shared reference; use inspect_screen for controls or detail=full for the whole snapshot.",
+             {"tab_id": TAB_ID, "screen_id": SCREEN_ID, "refresh": {"type": "boolean", "default": False},
+              "detail": {**string(7), "enum": ["summary", "full"], "default": "summary"}, **BUDGET},
              ("tab_id", "screen_id"), read_only=False),
-        tool("inspect_screen", "Inspect the visible Modern UI and obtain record and control references. Supply a target to return only fields, grids, actions, or screen tabs.",
-             {"tab_id": TAB_ID, "target": INSPECTION_TARGET}, ("tab_id",)),
+        tool("inspect_screen", "Inspect the visible Modern UI. The result carries one shared reference (ref): a control reference is ref plus the control's name, view, or container. Supply a target to return only fields, grids, actions, or screen tabs.",
+             {"tab_id": TAB_ID, "target": INSPECTION_TARGET, **BUDGET}, ("tab_id",)),
         tool("select_tab", "Select an Acumatica screen tab by exact technical ID or caption, including tabs in overflow. Supply the tab bar container if multiple bars match.",
              {"tab_id": TAB_ID, "screen_id": SCREEN_ID, "tab_name": string(256), "container": string(256)},
              ("tab_id", "screen_id", "tab_name"), read_only=False),
-        tool("invoke_action", "Dispatch a supported Acumatica form or grid action and report any observed transition. Supply the current record reference and scope as applicable.",
+        tool("invoke_action", "Dispatch a command from the rendered form or grid toolbar, or a button of the open dialog (scope=dialog). The command is a technical name or exact caption. Supply the current record reference. Optional expect {field, value} waits for that field value and reports confirmed.",
              {"tab_id": TAB_ID, "screen_id": SCREEN_ID, "command": string(256),
-              "scope": {**string(4), "enum": ["form", "grid"]}, "container": string(256), "record_ref": RECORD},
+              "scope": {**string(6), "enum": ["form", "grid", "dialog"]}, "container": string(256), "record_ref": RECORD,
+              "expect": object_schema({"field": string(256), "value": VALUE}, ("field", "value"))},
              ("tab_id", "screen_id", "command"), read_only=False, destructive=True),
         tool("get_operation_status", "Read visible LongRun and processing status. Pass the last observation_id as after to wait briefly for a change.",
              {"tab_id": TAB_ID, "after": {**string(24, 24), "pattern": r"[0-9a-f]{24}"},
-              "wait_ms": {"type": "integer", "minimum": 0, "maximum": 5000}}, ("tab_id",)),
+              "wait_ms": {"type": "integer", "minimum": 0, "maximum": 5000}, **BUDGET}, ("tab_id",)),
         tool("read_trace", "Read bounded messages from Trace opened by the source screen. Optionally read stack frames for the first matching message.",
              {"tab_id": TAB_ID, "limit": {"type": "integer", "minimum": 1, "maximum": 20},
               "severity": {**string(8), "enum": ["problems", "error", "warning", "all"]},
               "include_stack": {"type": "boolean"},
-              "request_index": {"type": "integer", "minimum": 0, "maximum": 9}}, ("tab_id",), read_only=False),
-        tool("read_grid", "Read bounded grid rows and report actual coverage.",
-             {"tab_id": TAB_ID, "grid_ref": CONTROL, "limit": {"type": "integer", "minimum": 1, "maximum": 200}},
+              "request_index": {"type": "integer", "minimum": 0, "maximum": 9}, **BUDGET}, ("tab_id",), read_only=False),
+        tool("read_grid", "Read bounded grid rows and report actual coverage. Rows carry their index. Column names are listed once; set details for full column metadata and columns to return selected columns only.",
+             {"tab_id": TAB_ID, "grid_ref": CONTROL, "limit": {"type": "integer", "minimum": 1, "maximum": 200},
+              "columns": array(string(256), 40), "details": {"type": "boolean", "default": False}, **BUDGET},
              ("tab_id", "grid_ref", "limit")),
-        tool("set_grid_cell", "Edit a visible text, numeric, or date grid cell with an exact business row key. Saving remains a separate operation.",
-             {"tab_id": TAB_ID, "grid_ref": CONTROL, "key": KEY, "column": string(256), "value": VALUE},
-             ("tab_id", "grid_ref", "key", "column", "value"), read_only=False),
+        tool("set_grid_cell", "Edit a visible text, numeric, or date grid cell. Address the row by an exact business key or by the row index that read_grid or a row-adding action returned. The result lists the changed cells of the row. Saving remains a separate operation.",
+             {"tab_id": TAB_ID, "grid_ref": CONTROL, "key": KEY, "row_index": integer(0, 100000),
+              "column": string(256), "value": VALUE},
+             ("tab_id", "grid_ref", "column", "value"), read_only=False),
         tool("filter_grid", "Apply an Acumatica grid filter using its visible UI.",
              {"tab_id": TAB_ID, "grid_ref": CONTROL, "filter": GRID_FILTER},
              ("tab_id", "grid_ref", "filter"), read_only=False),
         tool("open_record", "Open the row matching an exact business key through its visible link.",
              {"tab_id": TAB_ID, "grid_ref": CONTROL, "key": KEY},
              ("tab_id", "grid_ref", "key"), read_only=False),
-        tool("new_record", "Open a blank record with the screen's Insert or New action.",
+        tool("new_record", "Open a blank record with the screen's Insert or New action. The result is a compact summary with a shared reference.",
              {"tab_id": TAB_ID}, ("tab_id",), read_only=False),
         tool("set_field", "Enter a field value on the current form and observe dependent changes.",
              {"tab_id": TAB_ID, "field_ref": CONTROL, "value": VALUE},
@@ -135,10 +157,32 @@ TOOLS = {
              {"tab_id": TAB_ID, "field_ref": CONTROL, "key": string(1024)},
              ("tab_id", "field_ref", "key"), read_only=False),
         tool("open_lookup", "Open a field's lookup and return the rendered option keys.",
-             {"tab_id": TAB_ID, "field_ref": CONTROL}, ("tab_id", "field_ref"), read_only=False),
+             {"tab_id": TAB_ID, "field_ref": CONTROL, **BUDGET}, ("tab_id", "field_ref"), read_only=False),
         tool("save_record", "Save the expected record after checking its current Acumatica context.",
              {"tab_id": TAB_ID, "record_ref": RECORD}, ("tab_id", "record_ref"),
              read_only=False, destructive=True),
+        tool("wait_for", "Wait until the screen reaches a state: a field value, an open or closed dialog, a grid row count, or no busy indicator. Returns met or not met with the observed state.",
+             {"tab_id": TAB_ID, "condition": WAIT_CONDITION, "timeout_ms": integer(100, 20000)},
+             ("tab_id", "condition")),
+        tool("diagnose_screen", "Collect the evidence for a screen problem in one call: ScreenID, context, errors, dialog, operation state, the cached versions, and optionally Trace messages.",
+             {"tab_id": TAB_ID, "include_trace": {"type": "boolean", "default": False},
+              "trace_limit": integer(1, 20), **BUDGET}, ("tab_id",), read_only=False),
+        tool("read_record", "Read the open record in one call: header values, the fields and bounded grid rows of the listed screen tabs. It selects those tabs and does not edit anything.",
+             {"tab_id": TAB_ID, "tabs": array(string(256), 8), "grid_limit": integer(1, 50), **BUDGET},
+             ("tab_id",), read_only=False),
+        tool("read_visible", "Fallback read: the rendered text and controls (kind, caption, name, enabled, value) of the active dialog, the screen, or one container. Use it when a specialized tool cannot show what is on the page.",
+             {"tab_id": TAB_ID, "scope": {**string(9), "enum": ["screen", "dialog", "container"], "default": "screen"},
+              "container": string(256), **BUDGET}, ("tab_id",)),
+        tool("press_control", "Fallback action: click one visible control of the active dialog or screen by its exact caption, optionally by role (button, link, tab, menuitem, checkbox) and container. It applies the same record, policy, and read-only guards as invoke_action. Verify the result with expect or a read.",
+             {"tab_id": TAB_ID, "screen_id": SCREEN_ID, "label": string(256),
+              "role": {**string(8), "enum": ["button", "link", "tab", "menuitem", "checkbox"]},
+              "container": string(256), "record_ref": RECORD,
+              "expect": object_schema({"field": string(256), "value": VALUE}, ("field", "value"))},
+             ("tab_id", "screen_id", "label"), read_only=False, destructive=True),
+        tool("set_tab_mode", "Restrict a tab to read-only. Every operation that edits, saves, or runs a changing command is then refused for that tab. The restriction cannot be lifted through this contract.",
+             {"tab_id": TAB_ID, "mode": {**string(9), "enum": ["read_only"]}}, ("tab_id", "mode"), read_only=False),
+        tool("get_evidence", "Return the bounded log of this backend's calls and observations, newest last, for citing what was seen. Supply a tab_id to limit it to one tab.",
+             {"tab_id": TAB_ID, "limit": integer(1, 100)}, ()),
     ]
 }
 
@@ -167,6 +211,9 @@ def matches(rule, value):
     if kind == "number":
         return (type(value) is int and abs(value) <= 2 ** 53 - 1
                 or type(value) is float and math.isfinite(value))
+    if kind == "array":
+        return (isinstance(value, list) and len(value) <= rule["maxItems"]
+                and all(matches(rule["items"], item) for item in value))
     if kind == "boolean":
         return type(value) is bool
     return value is None
@@ -179,8 +226,23 @@ def validate_arguments(name, args):
     if not matches(schema, args):
         raise OperationError("invalid_arguments", f"Arguments for {name} do not match its published schema.")
     defaults = {key: rule["default"] for key, rule in schema["properties"].items() if "default" in rule}
-    return {**defaults, **args}
+    arguments = {**defaults, **args}
+    for ref_name in ("field_ref", "grid_ref"):
+        if ref_name in arguments:
+            reference = {**REFERENCE_DEFAULTS, **arguments[ref_name]}
+            if not reference["name"] and not reference["label"]:
+                raise OperationError("invalid_arguments", f"{ref_name} needs a name or a label.")
+            arguments[ref_name] = reference
+    if name == "find_screen" and ("screen_id" in arguments) == ("query" in arguments):
+        raise OperationError("invalid_arguments", "find_screen needs exactly one of screen_id or query.")
+    if name == "set_grid_cell" and ("key" in arguments) == ("row_index" in arguments):
+        raise OperationError("invalid_arguments", "set_grid_cell needs exactly one of key or row_index.")
+    return arguments
 
 
 def envelope(**fields):
     return {"service": SERVICE, "contract_version": CONTRACT_VERSION, **fields}
+
+
+# Identifies the published tool catalog. The backend reports it, and the facade compares it with its own copy.
+CATALOG = hashlib.sha256(json_bytes(TOOLS)).hexdigest()[:16]

@@ -1,8 +1,17 @@
 # Acumatica Browser MCP
 
-Build the local Chrome integration defined in [acumatica-mcp-plan.md](acumatica-mcp-plan.md) for Acumatica engineering workspaces such as `codex-acwl` and `claude-acwl`. Codex and Claude Code use the same tools, schemas, and result semantics. Use Project Accounting, Construction, and Construction Project Management scenarios to validate the shared Modern UI adapter.
+Build the local Chrome integration defined in [acumatica-mcp-plan.md](acumatica-mcp-plan.md) for Acumatica engineering workspaces such as `codex-acwl` and `claude-acwl`. Codex and Claude Code use the same tools, schemas, and result semantics. Use Project Accounting, Construction, and Construction Project Management scenarios as acceptance examples that validate the shared Modern UI adapter. The toolkit itself stays general: see [the concept](docs/strategy/concept.md).
 
 Write all new Markdown files and code comments in English. Use the product source and Selenium tests from the engineering workspace as reference material. Confirm runtime selectors and behavior in Chrome on the target Acumatica build.
+
+## Scope of the Toolkit
+
+The MCP server and the base skills implement general Acumatica and Modern UI concepts only: sign-in, navigation, forms and fields, lookups, grids, screen tabs, toolbar and dialog commands, long-running operations, Trace, Help, and the feature-enablement screen. They contain no business scenario, no ScreenID-specific logic, and no field names of a particular form. This is an Acumatica-specific service, not a Project Accounting or billing service. [Concept](docs/strategy/concept.md) defines the layers and the decision rules. [Backlog](docs/strategy/backlog.md) tracks open findings and abstraction candidates.
+
+- Record keys come from operator settings (`record_keys`) or from the rendered form. Which commands an agent may run is operator policy (`action_policy`), not a per-screen list in code.
+- Scenarios such as creating and billing a project are acceptance examples that exercise the toolkit. Applied skills for a scenario or for support-request analysis are built on top of the base skill in a separate layer and are outside this project.
+- Tests, fixtures, and documents may use concrete screens. Code under `acumatica_proxy/`, `acumatica_contract/`, `acumatica_mcp/`, and `skills/acumatica-site/` may not.
+- When a scenario needs something the tools cannot do, add or generalize a concept (for example dialog replies or an action policy) rather than a scenario-specific command.
 
 ## Runtime and Process Boundaries
 
@@ -43,7 +52,7 @@ Use the supplied QA URL for anonymous checks.
 | Base URL | `http://bel-hyp-qa-065.int.adds.acumatica.com:30257/` |
 | Version endpoint | `http://bel-hyp-qa-065.int.adds.acumatica.com:30257/entity` |
 
-Include this address and a virtual-directory variant in normalization tests. The login page and anonymous version endpoint have responded to direct HTTP checks. Confirm the same slice through Chrome from each workspace. Record the chosen training tenant, standard form, Generic Inquiry, and customized screen before running the acceptance scenario. `PM301000` is a candidate for the standard form, subject to availability on the selected build and tenant.
+Include this address and a virtual-directory variant in normalization tests. The login page and anonymous version endpoint have responded to direct HTTP checks. Confirm the same slice through Chrome from each workspace. Record the chosen training tenant, standard form, Generic Inquiry, and customized screen before running the acceptance scenario. `PM301000` is a candidate for the standard form in the acceptance scenario only, subject to availability on the selected build and tenant. No product code depends on it.
 
 ## Sign-In and Modern UI Actions
 
@@ -53,7 +62,7 @@ Include this address and a virtual-directory variant in normalization tests. The
 - For each baseline interaction, implement and verify a standard path and a fallback using more general scoped inspection and visible UI controls. Both paths must verify the same target and observable result. Use the [Modern UI control groups](docs/strategy/modern-ui-controls.md) to plan this coverage.
 - Support screen navigation by `ScreenID`, entry forms substituted by lists or Generic Inquiries, grid filters, record selection by business key, field entry, and lookup selection. Account for localization and user permissions. Report whether grid results cover visible rows, one page, or the requested range. Bound the row count and response size.
 - Treat the first load after Chrome startup, sign-in, or opening a new control as potentially cold. Prefer the existing tab and check the next required control, key, or grid rather than assuming a ready shell has loaded the data. Use the selector's own search or scoped column filter and the target grid's quick search or column filter. Check the exact business key and the observed coverage before acting. Follow the [Acumatica Site skill](skills/acumatica-site/SKILL.md) for user workflows.
-- Send user-level input through Chrome. Wait for observable outcomes such as updated dependent fields, refreshed grid rows, a dialog, or validation errors. Return the changed fields and form state. Surface unsaved changes for user resolution. Make saving a separate call that verifies the expected site, tenant, screen, and record key, plus company and branch when relevant. Perform the first save on the configured training tenant and verify it by rereading after refresh. Defer `Release`, `Process`, and `Delete` to future scope.
+- Send user-level input through Chrome. Wait for observable outcomes such as updated dependent fields, refreshed grid rows, a dialog, or validation errors. Return the changed fields and form state. Surface unsaved changes for user resolution. Make saving a separate call that verifies the expected site, tenant, screen, and record key, plus company and branch when relevant. Perform the first save on the configured training tenant and verify it by rereading after refresh. By default the agent may run every command the site offers to the signed-in user (`action_policy.profile` is `full`). The operator can restrict this with the profiles `read_only`, `edit`, or `edit_and_process` and with `allow` and `deny` lists. The restricted set (release, process, delete, void, reverse) stays available as a capability.
 
 ## Tool Contract
 
@@ -65,28 +74,37 @@ Keep tool names, argument schemas, and structured results identical across clien
 | `open_site(url)` | New tab, its `tab_id`, detected base URL, and loading or login state. |
 | `get_site_info(tab_id, refresh=false, source optional)` | Application build and database version with independent source and check time. `source="about"` reads the displayed application build. |
 | `sign_in_demo(tab_id, profile optional, tenant optional)` | Result of training login with an exact requested tenant when supplied, within the profile's site and tenant constraints. |
-| `find_screen(tab_id, screen_id)` | Scoped menu search with the requested ScreenID and verified identity or visible navigation candidates. |
+| `find_screen(tab_id, screen_id or query, open optional)` | Search box lookup by ScreenID or by screen caption. Returns the verified identity or the visible menu candidates. With `open=true` the single exact caption match is clicked and its ScreenID returned as `opened_screen_id`. |
 | `get_screen_help(tab_id, topic optional, wait_ms optional, close optional)` | Open contextual Help for the active screen and read its sections. Select an exact heading or topic, or dismiss inline Help. |
 | `open_screen(tab_id, screen_id, refresh=false)` | Navigation outcome and resulting screen state, with an explicit reload option for the current screen. |
 | `inspect_screen(tab_id, target optional)` | Snapshot of the form, visible context, and control references. A target restricts the result to fields, grids, actions, or screen tabs and can specify an exact name, view, or container. |
 | `select_tab(tab_id, screen_id, tab_name, container optional)` | Selection of a screen tab by exact technical ID or caption with verified active state, including available tab overflow. |
-| `invoke_action(tab_id, screen_id, command, scope optional, container optional, record_ref optional)` | Dispatch an approved command in its form or grid toolbar and report any observed transition. The caller verifies the business result. |
+| `invoke_action(tab_id, screen_id, command, scope optional, container optional, record_ref optional, expect optional)` | Dispatch a command by technical name or exact caption from the rendered form or grid toolbar, or answer the open dialog with `scope="dialog"`. Operator policy can refuse a command. `expect {field, value}` waits for that value and reports `confirmed`. Without it the caller verifies the result. |
 | `get_operation_status(tab_id, after optional, wait_ms optional)` | Visible LongRun or processing state, with a bounded wait for an observation to change. |
 | `read_trace(tab_id, limit optional, severity optional, include_stack optional, request_index optional)` | Bounded messages in the source screen's Trace view, with request scope and correlation evidence. |
-| `read_grid(tab_id, grid_ref, limit)` | Bounded rows, current filter, and actual coverage. |
-| `set_grid_cell(tab_id, grid_ref, key, column, value)` | Edit a supported cell on an observed business row and return its committed UI value. Save remains separate. |
+| `read_grid(tab_id, grid_ref, limit, columns optional, details optional)` | Bounded rows with their index, column names listed once, current filter, and actual coverage. `columns` selects cells, `details` returns full column metadata. |
+| `set_grid_cell(tab_id, grid_ref, key or row_index, column, value)` | Edit a supported cell on a row addressed by an observed business key or by its index. Return the committed UI value and the changed cells of the row. Save remains separate. |
 | `filter_grid(tab_id, grid_ref, filter)` | Applied filter and resulting grid state. |
 | `open_record(tab_id, grid_ref, key)` | Record selected by business key from a grid or Generic Inquiry and the resulting card context. |
 | `new_record(tab_id)` | New draft opened through the current screen's Insert command. |
-| `set_field(tab_id, field_ref, value)` | Field state, dependent field changes, and validation messages. |
+| `set_field(tab_id, field_ref, value)` | Changed fields (including dependent ones), validation messages, a compact screen summary, and `dialog_open` with the dialog message and buttons when the edit opens a dialog. A reference needs `tab_id`, `screen_id`, and `name`. |
 | `select_lookup(tab_id, field_ref, key)` | Selected value, dependent field changes, and validation messages. |
 | `open_lookup(tab_id, field_ref)` | Rendered keys from the field's lookup dialog. |
 | `save_record(tab_id, record_ref)` | Verified save outcome or validation errors for the expected record and context. |
+| `wait_for(tab_id, condition, timeout_ms optional)` | Wait for a field value, an open or closed dialog, a grid row count, or an idle screen. Return `met` or `not_met` with a compact screen summary. |
+| `diagnose_screen(tab_id, include_trace optional)` | Context, errors, dialog, operation state, cached versions, and optional Trace in one call. |
+| `read_record(tab_id, tabs optional, grid_limit optional)` | Header values plus the fields and bounded grid rows of the listed screen tabs. |
+| `read_visible(tab_id, scope optional, container optional)` | Fallback read. Rendered text and controls (kind, caption, name, enabled, value) of the active dialog, the screen, or one container. |
+| `press_control(tab_id, screen_id, label, role optional, container optional, record_ref optional, expect optional)` | Fallback action. Click one visible control by exact caption in the active dialog or screen. The record, policy, and read-only guards of `invoke_action` apply. A failure of a specialized tool names this fallback in `fallback`. |
+| `set_tab_mode(tab_id, mode)` | Make a tab read-only. Every edit, save, and changing command is then refused. The contract has no way to lift it. |
+| `get_evidence(tab_id optional, limit optional)` | Bounded log of calls and observations since backend start. It names targets and states and omits entered values. |
+
+Read tools accept `max_bytes`. The backend cuts the largest lists to fit and marks the result `truncated`. `open_screen` and `new_record` return a compact summary with one shared `ref` (control reference = `ref` plus the control's name). `detail="full"` returns the whole snapshot. The operator policy has a `profile` (`read_only`, `edit`, `edit_and_process`) besides `allow` and `deny`. The facade compares its tool catalog with the backend's and answers `contract_mismatch` when they differ.
 
 ## Implementation and Acceptance
 
 1. Establish independent startup and the stdio-to-backend link. Exercise both workspace configurations, including discovery while the backend is down, recovery without a client restart, and useful status for a conflicting or unavailable backend. Deliver `list_sites → open_site → get_site_info` from both clients before expanding the tool set.
 2. Add training sign-in and capture the runtime DOM fixtures. Verify the standard form, filtering and bounded reading, opening a Generic Inquiry record, and reading the customized form.
-3. Add field input, lookup, and separate save. The first live scenario creates a new project from an observed template on `PM301000` and verifies it after refresh. Run the complete scenario from both clients on the selected build. Check visible Chrome launch from a URL, demo sign-in, and resume after manual SSO on a suitably configured stand.
+3. Add field input, lookup, and separate save. The first live acceptance scenario creates a new project from an observed template on `PM301000` and verifies it after refresh. Treat a step the tools cannot perform as a missing general concept and record it in the backlog, not as a reason to add a scenario command. Run the complete scenario from both clients on the selected build. Check visible Chrome launch from a URL, demo sign-in, and resume after manual SSO on a suitably configured stand.
 4. Provide separate checks for backend health and facade discovery, plus `python -m unittest discover` from the repository root. Cover MCP framing and version handling, WebSocket framing and connection loss, tab discovery, base URLs, version parsing, and DOM locators. Integrate checks for a closed tab, denied Chrome connection, expired session, unavailable `/entity`, duplicate labels, and incomplete grid coverage. Verify startup with a clean Python installation and Chrome.
 5. Reuse the WebSocket and tab attachments as appropriate. Query targets once per connected Chrome for `list_sites`, batch DOM reads, and serve warm version reads from cache. Measure warm p50/p95 for the site list, screen snapshot, 50 available rows, and cached versions. Measure Chrome and Acumatica wait times separately for cold launch, version refresh, navigation, and `CommitChanges`. Record CDP call counts and response sizes. Set timing thresholds after baseline measurements on the target stand.

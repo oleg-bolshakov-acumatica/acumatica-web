@@ -1,5 +1,7 @@
 # Acumatica Site MCP
 
+A general toolkit for working in a live Acumatica site: an MCP server and base skills for Modern UI. It contains no business scenario. Business examples such as project billing are acceptance examples only. See the [concept](docs/strategy/concept.md) for the layers and rules, and the [backlog](docs/strategy/backlog.md) for open findings and ideas.
+
 Acumatica Site MCP connects local Codex and Claude Code sessions to Chrome on Windows. The backend owns Chrome, tab state, version caching, and Modern UI actions. The stdio facade exposes the same tool definitions to both clients.
 
 ## Local setup
@@ -58,7 +60,15 @@ Proxy requests appear in the `Start-Backend.ps1` window by default. Set `request
 
 Configure `training_profiles` in the backend settings when the agent needs to sign in. Each profile has a `base_url`, `username`, and local `password_file`. Set `tenant` in the profile or pass it explicitly to `sign_in_demo`. A tenant fixed by the profile governs whether a supplied tenant is accepted. Single-tenant forms can omit the selector. Set `default_training_profile` to the intended profile. The password files are read by the backend account.
 
-Once signed in, call `open_screen` and `inspect_screen`. Use the returned field and grid references for lookup, filtering, and edits. Use `new_record` for a new card and `open_lookup` to see its rendered selector keys. Call `select_lookup` with an exact key to use the rendered row or the selector's Search box. For a grid, use `filter_grid` for quick search or a column condition, then verify the exact business key in the resulting rows. Call `save_record` with the current record reference when the changes are ready to persist. Set `refresh=true` on `open_screen` to reload the current screen and verify the persisted result. Configure `record_keys` for additional forms using their visible technical field names. Projects and Invoices and Memos have built-in keys.
+Once signed in, call `open_screen` and `inspect_screen`. Use the returned field and grid references for lookup, filtering, and edits. Use `new_record` for a new card and `open_lookup` to see its rendered selector keys. Call `select_lookup` with an exact key to use the rendered row or the selector's Search box. For a grid, use `filter_grid` for quick search or a column condition, then verify the exact business key in the resulting rows. Call `save_record` with the current record reference when the changes are ready to persist. Set `refresh=true` on `open_screen` to reload the current screen and verify the persisted result. The record key of a form with record navigation is discovered from the rendered form: the leading header fields that end with a selector. Set `record_keys` to override it for a ScreenID using visible technical field names, for example `{"XX000000": ["View.KeyField"]}`.
+
+Mutating tools return the changed fields, validation messages, and a compact screen summary rather than a full snapshot. Use `inspect_screen` with a `target` for details. A field or grid reference needs `tab_id`, `screen_id`, and `name`. Add `view` or `container` to separate duplicates, and `record_key` and `draft_id` from the latest `record_ref`. When an edit opens a dialog, the result has `state: "dialog_open"` and `dialog_detail` with the message and buttons. Answer it with `invoke_action` and `scope: "dialog"`.
+
+`invoke_action` dispatches any command found in the rendered toolbar by technical name or exact caption. By default every command is allowed (`action_policy.profile` is `full`). The profile `edit` refuses commands that release, process in bulk, delete, or void (`release`, `process`, `delete`, `void`, `reverse`, and their `All` variants) unless listed in `action_policy.allow`. Use `action_policy.deny` to block further commands in any profile. Both take command names or captions. Restart the backend after changing the policy.
+
+`action_policy.profile` selects a base level: `read_only` (no edit, save, or changing command on any tab), `edit` (restricted commands refused), `edit_and_process` (also allows `release` and `process`, still refuses `delete` and `void`), or `full` (the default, everything the site offers). `allow` and `deny` refine it. An agent can additionally call `set_tab_mode(tab_id, "read_only")` for one tab. That restriction cannot be lifted through the tools.
+
+Read results are compact by default. `open_screen` and `new_record` return a summary with a shared `ref`, and a control reference is that `ref` plus the control's name. Pass `detail="full"` for the whole snapshot. Read tools accept `max_bytes`. If the facade and backend publish different tools after an update, calls return `contract_mismatch`: reconnect the MCP server (for example `/mcp` in Claude Code).
 
 Use `inspect_screen` with `target={"kind":"fields","name":"CustomerID"}` for a targeted field read, or request `tabs`, `grids`, or `actions`. A focused field result includes the detected `editor_kind`. Use `select_tab` with the expected ScreenID and a technical `tab_name` or exact caption. Supply the returned tab bar container when multiple bars have a matching caption.
 
@@ -66,7 +76,7 @@ Use `find_screen` for menu discovery. Menu aliases can lead to a different navig
 
 Use `get_screen_help` from the form being investigated. It opens contextual Help and returns a short excerpt and section titles when the inline view is available. Pass an exact `topic` to read or open that section. When Help opens a separate documentation page, the tool returns a verified link. Use `close=true` to dismiss inline Help.
 
-The project walkthrough creates one PM301000 record from a template and verifies it after refresh. Run it against the intended QA instance and supply `--tenant` when applicable. [Modern UI source notes and walkthrough](docs/implementation/modern-ui.md) · [Verification evidence](docs/implementation/development-evidence.md)
+`scripts/project_smoke.py` is an acceptance example that creates a project from a template and verifies it after refresh. It is not part of the toolkit and shows how the general tools combine in one scenario. Run it against the intended QA instance and supply `--tenant` when applicable. [Modern UI source notes](docs/implementation/modern-ui.md) · [Verification evidence](docs/implementation/development-evidence.md)
 
 Set `include_metrics` in the backend config to collect CDP call counts, stage-specific backend waits, and result sizes. The load, lookup, and Save metrics identify where the backend waited for observable UI evidence. Use `python -m scripts.benchmark --tab-id <tab-id>` for the warm read path and add `--grid <technical-name>` for the 50-row sample.
 

@@ -1,6 +1,6 @@
 # Operation follow-up
 
-Choose a postcondition before starting a command. Examples include the persistent status of a specific record, an invoice reference and amount on a project's Invoices tab, or a feature checkbox on a validated feature set.
+Choose a postcondition before starting a command. Examples include the persistent status of a specific record, a value in a grid row on a related tab, or a feature checkbox on a validated feature set. Prefer `expect` on `invoke_action` or a targeted read to a full inspection.
 
 ## Cold loads and readiness
 
@@ -20,3 +20,12 @@ The first request after Chrome startup, sign-in, or a period of inactivity can t
 ## Enable or disable a feature
 
 Open `CS100000` and verify the intended site, the exact feature, and its activation state. Use **Modify**, set or clear the requested checkbox, and inspect dependency or licensing messages and changes to other features before using **Enable** to apply the selected set. If applying would also change a feature outside the user's request, obtain that decision first. Reopen or refresh the form to verify the active state and check the affected workspace or screen when it matters to the task. [Enable/Disable Features](https://beacon.acumatica.com/r/Form-Reference-Guide/Common-Settings-Forms/Enable/Disable-Features)
+
+## Reading before the page has settled
+
+A read taken right after navigation, an action, a save, or a refresh can precede the data. Typical signs: a grid with zero rows and no empty marker, a field that still holds its old value, a total that has not changed, a status that has not moved.
+
+1. Name the evidence that proves the final state: the empty marker for "no rows", the expected value for a field, the new status.
+2. If the tool reports `settling`, `rows: null`, `empty_confirmed: false`, or `unknown`, wait with `wait_for` (`grid_rows`, `field_value`, `idle`) and read again.
+3. Conclude "empty" or "unchanged" only after the proving evidence appears, or after two reads separated by `wait_for(idle)` agree.
+4. Report what was observed and when, not only the conclusion.

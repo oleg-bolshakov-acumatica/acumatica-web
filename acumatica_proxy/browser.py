@@ -105,7 +105,7 @@ class Tab:
 
     async def command(self, method, params=None):
         if self.browser.tabs.get(self.target_id) is not self:
-            raise OperationError("stale_tab", "The tab is no longer available. Call list_sites again.")
+            raise OperationError("stale_tab", "The tab reference is not current: the tab was closed or the backend restarted. Call list_sites for the current tab_id.")
         if not self.session:
             response = await self.browser.cdp.call("Target.attachToTarget", {
                 "targetId": self.target_id, "flatten": True,
@@ -403,7 +403,7 @@ class Browsers:
                 for tab in browser.tabs.values():
                     if tab.id == tab_id:
                         return tab
-        raise OperationError("stale_tab", "The tab is no longer available. Call list_sites again.")
+        raise OperationError("stale_tab", "The tab reference is not current: the tab was closed or the backend restarted. Call list_sites for the current tab_id.")
 
     async def close(self):
         await asyncio.gather(*(browser.cdp.close() for browser in self.browsers if browser.cdp is not None))

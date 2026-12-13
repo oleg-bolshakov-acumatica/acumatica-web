@@ -1,0 +1,114 @@
+# Backlog: findings and abstraction candidates
+
+Source: a review of the toolkit against the [concept](concept.md), based on a live run on the QA stand on 2026-12-13 (build 27.150.0017.0158). The run created and saved a project from a template and activated it. It stopped at billing because the toolkit has no such command and must not get one. Every item below is a general concept. None depends on a business scenario.
+
+Status values: done (implemented in 0.3.0 or 0.4.0), open, proposed, rejected.
+
+## Findings from the run
+
+| ID | Level | Finding | Status |
+| --- | --- | --- | --- |
+| M1 | MCP | Command access was a per-screen list in code. Replaced by commands found in the rendered toolbar plus operator `action_policy` (release, process, delete, void refused by default). | done |
+| M2 | MCP | Mutation results carried a full screen snapshot (about 30 KB each). They now return changed fields, validation, and a compact summary. | done |
+| M3 | MCP | References repeated eight fields per control. A reference now needs `tab_id`, `screen_id`, and `name`. | done |
+| M4 | MCP | An action returned `unknown` and needed a separate read. `invoke_action` accepts `expect {field, value}` and returns `confirmed`. | done |
+| M5 | MCP | An action failed with `control_unavailable` on a brief cover during rerender. It now retries inside the tool. | done |
+| M6 | MCP | The first open of a lookup returned `lookup_loading`. The internal wait is longer. No `lookup_loading` in run 2. | done |
+| M7 | MCP | References from `open_screen` on a blank form were rejected as stale. The guard now accepts a `<NEW>` key. | done |
+| M8 | MCP | A masked empty date was reported as a change. Mask placeholders now read as empty. | done |
+| M9 | MCP | `stale_tab` after a backend restart did not say why. The message now names the cause and the fix. | done |
+| M10 | MCP | Metrics were off by default. The example config enables them. `result_bytes` is part of the metrics. | done |
+| M11 | MCP | Scenario-specific code: built-in keys, a template-dialog auto-confirm, an AR alias table. Removed. Keys are discovered or configured. Dialogs are returned to the caller. | done |
+| M12 | MCP | The overview `inspect_screen` still returns a full reference per field. Return shared reference parts once per result. | done in 0.4.0 |
+| M13 | MCP | `sign_in_demo` once returned `manual_sign_in` while the login was completing. Check the wait after submit. | done in 0.4.0 |
+| M14 | MCP | A field's `role` and `editable` can differ between reads of the same field. Make the classification stable. | done in 0.4.0 |
+| B1 to B3, B5, B6 | Base skill | Economy rules, result table, boundary rule, default sign-in, and removal of the scenario example. | done |
+| B8 | Base skill | No evaluation set for skill behavior. Add general checks, for example select a lookup and verify dependents, filter a grid and check coverage, re-read after an unknown outcome. | done in 0.4.0 (references/checks.md) |
+
+## Run 2: change order on a project budget (2026-12-13, backend 0.3.0)
+
+Acceptance example: create a change order for the latest project, changing only the revenue budget. Result: change order `000020` saved and verified after a screen refresh (project, status On Hold, revenue change 500.00, commitment and cost totals 0.00). Nothing was released. The run used 20 tool calls and no direct Chrome input.
+
+Confirmed working: key discovery on a screen the toolkit had never seen (`Document.RefNbr`), compact mutation results (about 1 KB instead of 30 KB), first-try lookup and save, no `lookup_loading` (M6 closed), tab selection and grid edit by column.
+
+New defects. All are general. None depends on the change-order screen.
+
+| ID | Level | Defect | Evidence | Proposed fix | Status |
+| --- | --- | --- | --- | --- | --- |
+| D3 | MCP | The facade keeps the tool schemas it loaded at its start. After the backend was updated and restarted, the client still validated against the old contract: eight required reference fields, no `scope=dialog`, no `expect`. Nothing signals the mismatch. | `set_field` schema loaded after the restart still listed `base_url`, `view`, `container`, `label`, `role` as required. | The facade reports its contract version, `/status` reports the backend's, and a mismatch returns a clear "reconnect the MCP server" error. Consider the facade reading the catalog from the backend and sending `tools/list_changed`. | done in 0.4.0 |
+| D4 | MCP | `changed_fields` identifies a field by name, view, container, label, and role. A field that becomes read-only changes its role from `text` to `field`, so its change disappears from the result. | Customer filled from the project but absent from `changed_fields`. | Identify a field by view, container, and name when a name exists. Use role and label only as a fallback. | done in 0.4.0 |
+| D7 | MCP | `invoke_action` decides that a transition happened from fields, dialog, errors, and Save state. It ignores grid changes, so adding a grid row ends in `action_dispatched / unknown` although the row exists. | Grid `insert` returned `unknown`, the row was there. | Include row count and first-row signature of the grids in the transition test. Return `grid_changed` with the row count. | done in 0.4.0 |
+| D8 | MCP | A new grid row has no business key (`rendered_key: null`, key columns empty), and key values must be non-empty. The row can be addressed only through another column that happens to be unique. | New row addressed by `AccountGroupID`, then by the value just written. | Address a row by `index` as well as by key. Return the index and a row reference from a row-adding action. | done in 0.4.0 |
+| D9 | MCP | `set_grid_cell` returned `grid_edit_unconfirmed` for an edit that was committed. It also does not report dependent changes in the row. | `Amount` committed (500.00), revised amount and description changed, result said `unknown`. | Verify by re-reading the same row by index. Return the changed cells of the row, like `set_field` does for fields. | done in 0.4.0 |
+| D5 | MCP | The label of a grid can be the caption of a button inside it. | Grid `RevenueBudgetGrid` was labeled "View Change Request Details". | Take the label from the grid or its tab header, not from a command inside it. | done in 0.4.0 |
+| D6 | MCP | The container of a grid and the container of its commands differ for the same grid, so a filter by the grid's container returns no commands. | Container `RevenueBudget_RevenueBudgetGrid` for the grid, `RevenueBudgetGrid` for its commands. | Report one identifier for both, or accept either in `target.container` and `container`. | done in 0.4.0 |
+| D1 | MCP | `find_screen` returns a candidate with `screen_id: null`, so the match cannot be verified. | Candidate "Change Orders" for a query by ScreenID. | Return the ScreenID from the item's link when present, otherwise say it is unverified. | done in 0.4.0 |
+| D10 | MCP | Every `read_grid` repeats metadata of all columns and the grid reference. For one row that is more than twice the row data. | 27 columns echoed for a one-row grid. | Return column metadata only on request or when it changes. Add `columns` to select the returned columns. | done in 0.4.0 |
+| D11 | MCP | `open_screen` and `new_record` still return a full snapshot with a reference per field (10 to 14 KB). | Same as M12. | Merge with M12 and A8. Return a compact summary by default. | done in 0.4.0 |
+| D12 | MCP | The action list includes toolbar entries with an empty name and an empty label. They cannot be addressed or understood. | Two empty form entries, and many entries without a label. | Skip entries without identity, or return their position and icon class. | done in 0.4.0 |
+| D13 | MCP | A blank keyed form returns `record_ref: null`. The caller must know to call `new_record`. | `open_screen` on an empty form. | Say so in the result: `state: "blank_form"` with the hint `new_record`. | done in 0.4.0 |
+| B9 | Base skill | The skill does not say that only the grids of the active screen tab are visible, so a grid on another tab needs `select_tab` first. | The revenue grid appeared only after the tab was selected. | Add to the controls reference. | done in 0.4.0 |
+| B10 | Base skill | The skill does not describe how to add a row to a grid and address it (insert, then edit by key or index, then check totals). | The sequence was found by trial. | Add a general "grid row" section once D8 is fixed. | done in 0.4.0 |
+
+### Implementation notes (0.4.0)
+
+- D3: `/health` and `/status` report a catalog hash. The facade compares it before each call and answers `contract_mismatch`.
+- D13 is returned as `form: "blank"` with a `hint`, not as a new `state`, so that `require_ready` stays unchanged.
+- D5: a grid label comes from the grid's own attributes or its screen tab. When none exists it is empty rather than a button caption.
+- M14: a field's `role` now comes from its control kind. `editable` is an observation of the current state and can change legitimately.
+- A8 and D11: a result carries one `ref`. The per-control `ref` was removed. The tests and `scripts/project_smoke.py` build a control reference from it.
+- A4 and A5: `action_policy.profile` and the one-way `set_tab_mode`. A read-only tab still allows record navigation (`first`, `previous`, `next`, `last`, `refresh`) and the dialog replies `cancel`, `close`, `no`.
+- A6: `get_evidence` is bounded to 200 entries and omits entered values.
+- Live checks on the QA stand, 2026-12-13: role stability, grid label, `grid_state`, grid action container, and row addressing by index were checked through CDP. The full tool flow needs a backend restart and an MCP reconnect.
+
+### Run 3 findings
+
+| ID | Level | Finding | Status |
+| --- | --- | --- | --- |
+| D14 | MCP | The facade sent normalized references to the backend with `base_url: null`, which the backend rejected as `invalid_arguments`. Short references never worked end to end. The default is removed and a test validates the normalized arguments twice. | done |
+| D15 | MCP | `get_screen_help(topic=...)` stayed `help_pending` for a section link, even with `wait_ms=8000`. Open question: the link may open a new Wiki page. | open |
+| D16 | MCP | `find_screen` returns `screen_id: null` for every menu entry, so a caption search cannot verify identity. `open=true` returns `opened_screen_id` after the click. | accepted |
+| D17 | MCP | `expect` and `wait_for` did not match a field whose technical name has a prefix (`Document.Status`) when the caller gave the short name (`Status`). A name now matches with or without its dotted prefix. A new field row in `changed_fields` and `grid_changed` worked as designed in this run. | done |
+| B11 | Base skill | The Primary List convention was missing from the base skill. Added to `references/navigation.md`. | done |
+
+Run 3 outcome (2026-12-13, backend 0.4.0): cost projection by date `000001` for project `PR00000034` was created from the Primary List, saved, lines loaded (6), hold removed, and released. `Release` returned `confirmed` and a screen refresh showed Released. Default policy is now `full`. Observation: after the refresh the grid reported 0 rows right away (`counts.grids[].rows`). It may load after the form. Re-check with `wait_for(grid_rows)` before concluding that a grid is empty.
+
+Not exercised in this run: `scope=dialog`, `expect`, and short references, because of D3. Retest after reconnecting the MCP server. The "Add Budget Lines" command opens a dialog and is a good case for it.
+
+## Abstraction candidates
+
+| ID | Candidate | Why it is general | Level | Status |
+| --- | --- | --- | --- | --- |
+| A1 | **Wait for a state.** One tool that waits for a field value, a closed dialog, a row count, or a changed operation status. | Today each tool has its own wait. `expect` covers one case. | MCP | done in 0.4.0 |
+| A2 | **Screen diagnostics.** One call returning ScreenID, context, active errors and warnings, visible Trace entries, and operation state. | Every analysis of a problem starts with the same evidence. | MCP | done in 0.4.0 |
+| A3 | **Record read.** Header values, values by screen tab, and bounded grid rows in one call with a detail level. | Replaces the sequence select tab, inspect, read grid. | MCP | done in 0.4.0 |
+| A4 | **Policy profiles.** Named operator levels such as `read_only`, `edit`, `edit_and_process`, instead of command lists. | Safe default for analysis work. | MCP | done in 0.4.0 |
+| A5 | **Read-only tab.** A mode that refuses every mutation on a tab regardless of policy. | Guarantees that an analysis session changes nothing. | MCP | done in 0.4.0 |
+| A6 | **Evidence trail.** A bounded log of the calls and observations in a session, returned on request. | Lets an agent cite what it saw. Supports review of a conclusion. | MCP | done in 0.4.0 |
+| A7 | **Response budget.** A caller-set size limit with an explicit "truncated, narrow the target" marker on every read tool. | Makes cost predictable. | MCP | done in 0.4.0 |
+| A8 | **Shared reference.** One record reference per result, with controls addressed by name. | Finishes M3 and M12 for overview reads. | MCP | done in 0.4.0 |
+| A9 | **Escalation rules.** A base skill reference on when to stop and ask: unsaved changes, access denied, unexpected dialog, policy refusal. | These situations occur on every screen. | Base skill | done in 0.4.0 |
+| A10 | **Localization and rights.** A base skill reference on how visible captions, missing screens, and hidden commands vary by language and role. | Applies to every screen. | Base skill | done in 0.4.0 |
+| A11 | **Navigation patterns.** A base skill reference on list versus form, Generic Inquiry substitution, record links that open a new tab. | General Modern UI behavior. | Base skill | done in 0.4.0 |
+| A13 | **General fallback primitives.** Two scoped tools for the case where a specialized tool cannot act: `read_visible(scope)` returns the rendered text and controls of the active dialog, section, or container, and `press_control(target, expect)` clicks one visible control by role and label inside a scope. Both keep every guard: record context, read-only tab, action policy by label, verification of the result. Each specialized failure state names its fallback in the result (`fallback: "press_control"`). | AGENTS.md requires a standard path and a fallback for every baseline interaction. Today the fallback is a column of text in the skill, and it points to a browser channel that concept rule 3 forbids. | MCP and base skill | done in 0.5.0 |
+| A14 | **Settled-read guard.** A count or value read right after navigation, save, or an action can precede the data. Results report grids as `rows: null, state: "loading"` until the grid has rendered or shown its empty marker. The skill states the rule: zero rows, an empty field, or an unchanged value is not a conclusion until `wait_for` or a second read confirms it. | The run on 2026-12-13 reported a released projection with 0 grid rows right after a refresh. | MCP and base skill | done in 0.5.0 |
+| A12 | **Support-request analysis skill.** Collect context from the screen, Trace, version, and Help, then state findings with evidence. | An applied skill. It is out of scope for this project but needs A2, A5, and A6 first. | Layer 3 | out of scope (applied skill) |
+
+## Suggested order
+
+1. M12, M13, M14, then re-measure M6 after the backend restart.
+2. A5 and A4, because they make a read-only analysis session safe.
+3. A2 and A3, which cut the number of calls for analysis.
+4. A1, A7, and A8, which reduce cost and waiting.
+5. A9 to A11 in the base skill, together with B8.
+6. A12 after the items above.
+
+## How to use this file
+
+Add a finding with an ID, the level, and a status. Move an item to done only after a test or a live check. A candidate that turns out to depend on a scenario is rejected and recorded here with the reason.
+
+## Notes on 0.5.0
+
+- A14 was confirmed live: the grid of the released projection showed 0 rows right after the refresh and 6 rows a moment later. The summary now reports such a grid as loading (`rows: null`, `settling`), `wait_for(grid_rows)` waits for a settled grid, and `read_grid` marks `empty_confirmed: false`.
+- A13: `read_visible` and `press_control` were checked in Chrome with the DOM adapter (control listing, caption lookup, no match). The full tool flow needs the backend restart and `/mcp`.
+- In the live check the description of projection `000001` read "MCP review run 2026-12-13 billing", not the text this run saved. Check which record the tab showed before relying on it.

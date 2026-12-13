@@ -422,12 +422,15 @@ class ProcessTests(unittest.TestCase):
             versions = facade.tool("get_site_info", tab_id=tab_id, source="about")
             self.assertEqual(versions["application_build"]["source"], "about")
             info = facade.tool("inspect_screen", tab_id=tab_id)
-            by_field = {entry["name"]: entry["ref"] for entry in info["fields"]}
+            def control(snapshot, item):
+                return {**snapshot["ref"], "name": item["name"], "view": item["view"], "container": item["container"]}
+
+            by_field = {entry["name"]: control(info, entry) for entry in info["fields"]}
             choice = facade.tool("set_field", tab_id=tab_id, field_ref=by_field["Category"], value="Beta")
             self.assertEqual(choice["state"], "updated")
             period = facade.tool("set_field", tab_id=tab_id, field_ref=by_field["Type"], value="On Demand")
             self.assertEqual(period["state"], "updated")
-            updated = facade.tool("set_grid_cell", tab_id=tab_id, grid_ref=info["grids"][0]["ref"],
+            updated = facade.tool("set_grid_cell", tab_id=tab_id, grid_ref=control(info, info["grids"][0]),
                                   key={"Task": "REVENUE"}, column="Amount", value="100.00")
             self.assertEqual(updated["value"], "100.00")
             action = facade.tool("invoke_action", tab_id=tab_id, screen_id="PM301000", command="Activate",
@@ -441,9 +444,9 @@ class ProcessTests(unittest.TestCase):
                 pending = facade.tool("inspect_screen", tab_id=feature_tab, target={"kind": "fields"})
                 fields = {item["name"]: item for item in pending["fields"]}
                 self.assertEqual(fields["Status"]["value"], "Pending Activation")
-                facade.tool("set_field", tab_id=feature_tab, field_ref=fields["Construction"]["ref"], value=enabled)
+                facade.tool("set_field", tab_id=feature_tab, field_ref=control(pending, fields["Construction"]), value=enabled)
                 facade.tool("invoke_action", **args, command="Enable")
-                reloaded = facade.tool("open_screen", **args, refresh=True)
+                reloaded = facade.tool("open_screen", **args, refresh=True, detail="full")
                 fields = {item["name"]: item for item in reloaded["fields"]}
                 self.assertEqual(fields["Status"]["value"], "Validated")
                 self.assertIs(fields["Construction"]["value"], enabled)

@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "acumatica-site-mcp": {
+      "type": "stdio",
+      "command": "python",
+      "args": ["-m", "acumatica_mcp", "--config", ".local/config.json"],
+      "env": {
+        "PYTHONPATH": "."
+      }
+    }
+  }
+}
