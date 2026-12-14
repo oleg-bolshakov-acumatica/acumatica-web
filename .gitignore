@@ -1,3 +1,4 @@
 __pycache__/
 *.py[cod]
 .local/
+/.session-notes/web-mcp/

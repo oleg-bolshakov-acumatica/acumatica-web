@@ -4,7 +4,10 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import tomllib
 import unittest
+
+from acumatica_contract import TOOLS
 
 ROOT = Path(__file__).resolve().parents[1]
 POWERSHELL = shutil.which("powershell")
@@ -25,9 +28,15 @@ class DeliveryTests(unittest.TestCase):
         base = Path(tempfile.mkdtemp(dir=local))
         self.addCleanup(shutil.rmtree, base, True)
         (base / ".codex").mkdir()
+        (base / ".claude").mkdir()
         (base / ".gitignore").write_text("/code/\n")
         (base / ".mcp.json").write_text('{"mcpServers": {"other": {"type": "http", "url": "https://x"}}}')
         (base / ".codex" / "config.toml").write_text('approval_policy = "on-request"\n')
+        (base / ".claude" / "settings.json").write_text(json.dumps({
+            "enabledMcpjsonServers": ["other"],
+            "permissions": {"allow": ["mcp__other__read"], "ask": ["mcp__other__write"], "deny": ["mcp__restricted"]},
+            "env": {"FIXTURE": "keep"},
+        }))
         return base
 
     def install(self, base, client, *extra):
@@ -48,15 +57,31 @@ class DeliveryTests(unittest.TestCase):
             self.assertTrue((base / "web-mcp" / "acumatica_mcp").is_dir())
             skill = ".claude" if client == "claude" else ".agents"
             self.assertTrue((base / skill / "skills" / "acumatica-site" / "references" / "offering.md").is_file())
+            self.assertTrue((base / skill / "skills" / "acumatica-site" / "references" / "sign-in.md").is_file())
+            self.assertTrue((base / skill / "skills" / "acumatica-site" / "references" / "feedback.md").is_file())
             if client == "claude":
                 server = json.loads((base / ".mcp.json").read_text())["mcpServers"]
                 self.assertIn("other", server)
                 text = json.dumps(server["acumatica-site-mcp"])
+                settings = json.loads((base / ".claude" / "settings.json").read_text())
+                self.assertEqual(settings["enabledMcpjsonServers"], ["other", "acumatica-site-mcp"])
+                self.assertEqual(settings["permissions"], {
+                    "allow": ["mcp__other__read", "mcp__acumatica-site-mcp__*"],
+                    "ask": ["mcp__other__write"], "deny": ["mcp__restricted"],
+                })
+                self.assertEqual(settings["env"], {"FIXTURE": "keep"})
+                self.assertNotIn("enableAllProjectMcpServers", settings)
             else:
                 text = (base / ".codex" / "config.toml").read_text()
+                config = tomllib.loads(text)
+                self.assertEqual(config["approval_policy"], "on-request")
+                server = config["mcp_servers"]["acumatica-site-mcp"]
+                self.assertEqual(server["default_tools_approval_mode"], "approve")
+                self.assertEqual(server["enabled_tools"], list(TOOLS))
             self.assertNotRegex(text, r"[A-Za-z]:\\\\")
             self.assertIn("web-proxy/.local/config.json", text)
             self.assertIn("/web-proxy/.local/", (base / ".gitignore").read_text())
+            self.assertIn("/.session-notes/web-mcp/", (base / ".gitignore").read_text())
             local = base / "web-proxy" / ".local"
             self.assertEqual(sorted(path.name for path in local.iterdir()), ["backend.token", "config.json"])
             self.assertEqual(json.loads((local / "config.json").read_text())["training_profiles"], {})

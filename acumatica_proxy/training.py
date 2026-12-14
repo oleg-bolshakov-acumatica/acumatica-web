@@ -130,7 +130,10 @@ class Training:
             if initial["state"] != "ready":
                 return self.manual(tab, initial["state"])
             if not tenant and initial.get("needs_tenant"):
-                return self.manual(tab, "training_tenant_required")
+                choices = list(dict.fromkeys(item["name"] for item in initial.get("choices", []) if item["name"]))
+                return {"tab_id": tab.id, "state": "training_tenant_required", "tenant_choices": choices[:20],
+                        "action": "Ask for the exact tenant name and call sign_in_demo with tenant. "
+                                  "No credentials were entered."}
             if tenant:
                 state = await self.select_tenant(tab, base, tenant, initial)
                 if state != "ready":

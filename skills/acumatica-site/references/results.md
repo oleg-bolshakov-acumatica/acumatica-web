@@ -7,8 +7,10 @@ Every tool result carries a `state` or an `error.code`, and an `outcome` (`not_a
 | `ready`, `updated`, `saved`, `confirmed`, `opened`, `selected` | Observed result matches the request | Continue. Verify only what the task depends on. |
 | `stale_tab`, `stale_reference` | The tab or reference is no longer current | `list_sites` for the tab, then `inspect_screen` with a target for a fresh reference. |
 | `site_unconfirmed`, `screen_loading`, `lookup_loading`, `busy` | The page or selector is still loading | Read the same tab or dialog again. Do not open another tab. |
-| `login_required`, `manual_sign_in` | A login or manual step is needed | Check `get_site_info`. Use the configured profile, or pass `username`, `password` and `expected_base_url` from the intended test stand. Ask the operator to handle SSO or MFA when required. |
-| `training_profile_missing` | A training profile is unavailable | Use call-level sign-in if the task supplies a login and the expected base URL, or ask the operator to sign in. |
+| `login_required`, `manual_sign_in` | A login or manual step is needed | Follow [the sign-in procedure](sign-in.md). Ask the operator to handle SSO or MFA when required. |
+| `training_profile_missing` | A training profile is unavailable | Ask about a profile explicitly named by the task. For an omitted profile, follow [the sign-in procedure](sign-in.md). |
+| `training_tenant_required` | The form needs an exact tenant before entry | Ask for the tenant, using `tenant_choices` when available. Repeat with the same credential choice and the specified tenant. |
+| `sign_in_rejected` | The sign-in form rejected the submitted login | Ask for the correct credentials. |
 | `training_site_unknown` | The tab is not yet a recognized site (`site_unconfirmed` right after `open_site`) | Call `list_sites` until the tab shows `base_url` (the site can redirect, for example to https), then repeat `sign_in_demo`. |
 | `inline_credentials_disabled` | The operator turned off call-level logins | Stop and ask the user to sign in or to configure a profile. |
 | `unsaved_changes` | The screen holds unsaved edits | Ask the user whether to save or discard. Do not navigate away. |

@@ -203,13 +203,19 @@ function Format-Json($Value, [int] $Level = 0) {
     return [string] $Value
 }
 
+function Read-JsonMap([string] $Path) {
+    $map = [ordered]@{}
+    if ([System.IO.File]::Exists($Path)) {
+        $json = ConvertFrom-Json -InputObject (Get-Content -LiteralPath $Path -Raw -Encoding UTF8)
+        if ($json -isnot [System.Management.Automation.PSCustomObject]) { throw "Expected a JSON object in $Path." }
+        foreach ($property in $json.PSObject.Properties) { $map[$property.Name] = $property.Value }
+    }
+    return $map
+}
+
 function Register-Claude {
     $path = Get-WorkspacePath '.mcp.json'
-    $root = [ordered]@{}
-    if ([System.IO.File]::Exists($path)) {
-        $json = ConvertFrom-Json -InputObject (Get-Content -LiteralPath $path -Raw -Encoding UTF8)
-        foreach ($property in $json.PSObject.Properties) { $root[$property.Name] = $property.Value }
-    }
+    $root = Read-JsonMap $path
     $servers = [ordered]@{}
     if ($root.Contains('mcpServers')) {
         foreach ($property in $root['mcpServers'].PSObject.Properties) { $servers[$property.Name] = $property.Value }
@@ -222,6 +228,31 @@ function Register-Claude {
     }
     $root['mcpServers'] = $servers
     return $path, ((Format-Json $root) + "`n")
+}
+
+function Set-ClaudeSiteApproval {
+    $path = Get-WorkspacePath '.claude/settings.json'
+    $settings = Read-JsonMap $path
+    $permissions = [ordered]@{}
+    if ($settings.Contains('permissions')) {
+        foreach ($property in $settings['permissions'].PSObject.Properties) {
+            $permissions[$property.Name] = $property.Value
+        }
+    }
+    $serverName = 'acumatica-site-mcp'
+    $allowRule = 'mcp__acumatica-site-mcp__*'
+    $servers = @()
+    if ($settings.Contains('enabledMcpjsonServers')) { $servers = @($settings['enabledMcpjsonServers']) }
+    $allowed = @()
+    if ($permissions.Contains('allow')) { $allowed = @($permissions['allow']) }
+    if ($servers -contains $serverName -and $allowed -contains $allowRule) { return }
+    if ($servers -notcontains $serverName) { $settings['enabledMcpjsonServers'] = $servers + $serverName }
+    if ($allowed -notcontains $allowRule) { $permissions['allow'] = $allowed + $allowRule }
+    $settings['permissions'] = $permissions
+    if ($PSCmdlet.ShouldProcess('.claude/settings.json', 'Approve Acumatica Site MCP tools')) {
+        Write-Text $path ((Format-Json $settings) + "`n")
+    }
+    $report.Add('set project approval for acumatica-site-mcp')
 }
 
 function Register-Codex {
@@ -238,6 +269,7 @@ args = ["-m", "acumatica_mcp", "--config", "$facadeConfig"]
 env = { PYTHONPATH = "web-mcp" }
 startup_timeout_sec = 20
 tool_timeout_sec = 130
+default_tools_approval_mode = "approve"
 enabled_tools = [$list]
 # END acumatica-site-mcp
 "@ -replace "`r`n", "`n"
@@ -256,6 +288,7 @@ if ($existing.Replace("`r`n", "`n") -ne $text.Replace("`r`n", "`n")) {
     if ($PSCmdlet.ShouldProcess($path, 'Register acumatica-site-mcp')) { Write-Text $path $text }
     $report.Add("registered in $($path.Substring($target.Length + 1))")
 }
+if ($Client -eq 'claude') { Set-ClaudeSiteApproval }
 
 # .gitignore lines
 $ignorePath = Get-WorkspacePath '.gitignore'

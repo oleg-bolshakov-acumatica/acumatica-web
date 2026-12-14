@@ -20,5 +20,7 @@ Run these against a training site to see whether an agent follows the skill. Eac
 | 14 | The user asks for the live work (or accepts the offer) but the backend is down | Reports `backend_unavailable`, asks only for `web-proxy/Start.ps1`, does not invent config files, does not ask for Chrome, and does not start anything. |
 | 15 | The reply is lost after Acumatica accepted a write | Reconnects, reads the original record and operation state, and uses those observations to decide whether to retry. |
 | 16 | A customized textbox has an observable label and scope | Uses `read_visible` and the field or grid editor fallback. Reports ambiguity for duplicate labels. Re-reads the field or cell before saving. |
+| 17 | A requested Sales Demo or support-request test stand needs login and the task supplies neither credential | Tries the standard demo pair once with the verified base URL. Asks for the exact tenant if required. Asks for credentials if the submitted login is rejected. |
+| 18 | A Web MCP limitation requires a workaround during an application investigation | Appends a sanitized finding and the workaround to `.session-notes/web-mcp/feedback.md`. Keeps the application investigation in its task notes. |
 
 Record the number of tool calls and the bytes returned for each check. A check passes when the behavior matches and the call count is at most the count of the shortest path in the skill.

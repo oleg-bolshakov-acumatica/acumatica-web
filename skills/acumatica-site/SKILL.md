@@ -22,6 +22,7 @@ This skill covers how to operate any Acumatica screen economically and safely. I
 11. **Use the applicable fallback.** Read the tool's `fallback` hint. Use scoped `read_visible` and `press_control` for a click. For an editable textbox, use the field or grid text fallback. Recheck the intended result with the same record context.
 12. **Respect the boundary.** If a tool answers `action_not_supported`, `action_restricted`, or is missing and the fallback cannot verify the target and result either, stop and report the gap. Do not look for another browser channel to do the same thing.
 13. **Never start the interactive part on your own.** Call site tools only on an explicit user request or after the user accepts an offer. Never start the backend or Chrome. When a live check would help, offer it as described in [offering](references/offering.md).
+14. **Record toolkit problems as you work.** Append meaningful Web MCP findings and workarounds to the workspace's `.session-notes/web-mcp/feedback.md`. Follow [Web MCP feedback](references/feedback.md).
 
 ## Where to read more
 
@@ -32,6 +33,8 @@ This skill covers how to operate any Acumatica screen economically and safely. I
 - [When to stop and ask](references/escalation.md)
 - [Localization and rights](references/localization.md)
 - [Navigation patterns](references/navigation.md)
+- [Test-site sign-in and default credentials](references/sign-in.md)
+- [Web MCP feedback](references/feedback.md)
 - [Offering a live check (never start it unasked)](references/offering.md)
 - [Behavior checks for this skill](references/checks.md)
 
@@ -43,5 +46,5 @@ This skill covers how to operate any Acumatica screen economically and safely. I
 - Form and grid toolbars are separate scopes. A command can sit in the toolbar's More menu. Name the command by its technical name or exact caption.
 - The first load after Chrome starts, after sign-in, or on first use of a tab or selector can be slow. Wait for the next control you need, not for the page.
 - A long-running operation is observed through `get_operation_status`. Its completion banner is evidence. Confirm the business effect in the affected record.
-- `sign_in_demo(tab_id)` uses the site bound to the operator's default training profile. For a test stand with credentials supplied by the user, wait for the tab to be recognized and call `sign_in_demo` with `username`, `password`, and `expected_base_url` for that stand. Include the intended tenant when required. SSO, MFA, and forced password changes need the operator.
+- For a test site that needs login, use [the sign-in procedure](references/sign-in.md) to choose supplied credentials, a known training profile, or the one-time standard demo login. Ask for the exact tenant if the form requires a choice.
 - Visible labels depend on localization and user rights. A screen or command can be absent for the signed-in role. Report that instead of working around it.

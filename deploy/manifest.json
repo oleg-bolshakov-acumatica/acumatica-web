@@ -73,7 +73,8 @@
   "gitignore": [
     "/web-proxy/.local/",
     "/web-mcp/**/__pycache__/",
-    "/web-proxy/**/__pycache__/"
+    "/web-proxy/**/__pycache__/",
+    "/.session-notes/web-mcp/"
   ],
   "workflow_skills": [
     "acumatica-support-request-analysis",

@@ -1,0 +1,10 @@
+{
+  "enabledMcpjsonServers": [
+    "acumatica-site-mcp"
+  ],
+  "permissions": {
+    "allow": [
+      "mcp__acumatica-site-mcp__*"
+    ]
+  }
+}

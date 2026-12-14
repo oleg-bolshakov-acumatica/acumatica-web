@@ -14,3 +14,5 @@ Operating rules:
 - Prefer narrow reads (`read_record`, `diagnose_screen`, `inspect_screen` with a target, `read_grid` with a small limit). Conclude only from a settled page.
 
 Return a compact digest: the goal, the site and screen, what you observed (field values, rows, messages) with the coverage of each read, what could not be verified, and the `get_evidence` summary. Do not paste snapshots, full grids, or raw tool JSON.
+
+Include any Web MCP limitations and workarounds described in the skill's feedback reference. Return them to the dispatcher for appending to `.session-notes/web-mcp/feedback.md`.

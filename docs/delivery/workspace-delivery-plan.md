@@ -67,8 +67,8 @@ Notes:
 
 | Client | File | Entry |
 | --- | --- | --- |
-| Claude Code | `.mcp.json` | Server `acumatica-site-mcp`, `python -m acumatica_mcp --config web-proxy/.local/config.json`, `PYTHONPATH=web-mcp`. |
-| Codex | `.codex/config.toml` | `[mcp_servers.acumatica-site-mcp]` with the same command and environment, `startup_timeout_sec = 20`, `tool_timeout_sec = 130`, and an `enabled_tools` list that names every published tool. |
+| Claude Code | `.mcp.json` and `.claude/settings.json` | Registers `acumatica-site-mcp` and merges its project server approval and `mcp__acumatica-site-mcp__*` tool allow rule. |
+| Codex | `.codex/config.toml` | Registers `[mcp_servers.acumatica-site-mcp]` with `default_tools_approval_mode = "approve"` and every published tool in `enabled_tools`. |
 
 The install script merges the entry (JSON merge or a TOML block between markers). It leaves the existing servers alone.
 
@@ -79,16 +79,14 @@ Decision: the server is **registered and enabled from the start**. "Never automa
 - The facade is inert. `tools/list` works without the backend, and nothing opens Chrome or a connection until a tool is called.
 - The backend is started only by the user with `web-proxy/Start.ps1`. Without it every tool call returns the actionable state `backend_unavailable`, and the agent says so and does not start it.
 - The agent calls site tools only on an explicit user request or an accepted offer (section 6). The router and the skill state this rule.
-- `mcp__acumatica-site-mcp` is not put on the permission allow list, so the first site call in a session asks for approval.
-
-The installed Codex `enabled_tools` list names every published tool. Claude Code needs no extra setting.
+- Tool calls for `acumatica-site-mcp` use the project approval defaults once the workspace is trusted. The client can still apply more specific rules and managed policy. [Codex configuration](https://learn.chatgpt.com/docs/config-file/config-reference) · [Claude Code permissions](https://code.claude.com/docs/en/permissions#mcp) · [Claude Code project approval and trust](https://code.claude.com/docs/en/mcp#project-server-approvals-and-workspace-trust)
 
 ### Workspace policy template
 
 The delivered `web-proxy/config/web-proxy.config.example.json` sets:
 
 - `action_policy.profile = "full"`, the same default as the toolkit. The operator can restrict it by editing the local config and restarting the backend, and the agent can lock one tab with `set_tab_mode(read_only)`. The skill still makes the tab read-only for analysis tasks (offer rule, step 4).
-- One training profile for the site the user names, with the password in a local file under `web-proxy/.local/`.
+- An operator can add a site-bound training profile with its password in a local file under `web-proxy/.local/`. The base skill also supports the standard demo login for an authorized test site when the task omits credentials. [Sign-in procedure](../../skills/acumatica-site/references/sign-in.md)
 
 Loopback from the agent sandbox to `127.0.0.1:<port>` must work. Verify it for Codex (`workspace-write` sandbox) and Claude Code before the rollout. Record the result in the workspace README.
 
@@ -99,7 +97,7 @@ Add four marked blocks. The text is the same for both files except for the clien
 1. **Repository-Local MCP.** One bullet for `acumatica-site-mcp`: optional, user-started, opt-in; backend `web-proxy` at `127.0.0.1:8766`, started by `web-proxy/Start.ps1`; `web-mcp/scripts/Check-WebMcp.ps1` validates the setup. Add it after the SQL facade bullet and say that it is not part of the fixed always-on set.
 2. **Highest-Priority Context Access Rule.** One line: `acumatica-site` is the only path for live work in an Acumatica site UI. It is used on an explicit user request or an accepted offer, never automatically, never on production, and it does not replace SQL, Jira, Wiki, or code evidence.
 3. **Mode Router.** A supporting capability, not a primary mode: *Interactive site work (on request).* Describe the offer rule from section 6.
-4. **Safety.** Training or QA sites only. Credentials stay in the backend. An `unknown` outcome is read before any retry. Restricted commands follow the operator policy. Evidence from the site goes into session notes (site URL, build, tenant, what was observed).
+4. **Operational records.** Follow operator policy and verify an `unknown` outcome before retrying. Record business evidence in the task's notes. Append Web MCP problems and workarounds to the workspace's `.session-notes/web-mcp/feedback.md`. [Feedback journal](../../skills/acumatica-site/references/feedback.md)
 
 Update `README.md` of each workspace: the MCP table, the skill list, getting started (start `web-proxy/Start.ps1` only when needed), and the check scripts.
 

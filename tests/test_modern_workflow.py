@@ -457,6 +457,23 @@ class InlineCredentialTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(error.exception.details["code"], "training_site_mismatch")
         self.assertEqual(tab.keyboard, [])
 
+    async def test_call_level_login_returns_tenants_before_entering_credentials(self):
+        tab, training = self.training()
+
+        async def evaluate(_):
+            return {"state": "ready", "needs_tenant": True, "choices": [
+                {"name": "Demo East", "key": "1"}, {"name": "Demo West", "key": "2"},
+            ]}
+
+        tab.evaluate = evaluate
+        result = await training.sign_in_demo(tab.id, username="fixture-user", password="fixture-secret",
+                                             expected_base_url=BASE)
+        self.assertEqual(result["state"], "training_tenant_required")
+        self.assertEqual(result["tenant_choices"], ["Demo East", "Demo West"])
+        self.assertEqual(tab.keyboard, [])
+        self.assertEqual(tab.submit_calls, 0)
+        self.assertNotIn("fixture-secret", json_bytes(result).decode())
+
     async def test_operator_can_disable_call_level_login(self):
         tab, training = self.training(inline_credentials=False)
         with self.assertRaises(OperationError) as error:

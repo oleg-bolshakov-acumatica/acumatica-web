@@ -4,3 +4,4 @@ args = ['-m', 'acumatica_mcp', '--config', 'C:\Path\To\copied\project\.local\con
 cwd = 'C:\Path\To\copied\project'
 startup_timeout_sec = 10
 tool_timeout_sec = 50
+default_tools_approval_mode = "approve"
