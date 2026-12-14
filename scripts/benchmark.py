@@ -55,7 +55,8 @@ def main():
         if args.operation_status:
             cases.append(("get_operation_status", tab))
         if args.grid:
-            grids = [item["ref"] for item in inspection["grids"] if item["name"] == args.grid]
+            grids = [{**inspection["ref"], **{key: item[key] for key in ("name", "view", "container")}}
+                     for item in inspection["grids"] if item["name"] == args.grid]
             if len(grids) != 1:
                 raise OperationError("grid_unavailable", "Choose a unique, visible grid.")
             cases.append(("read_grid", {**tab, "grid_ref": grids[0], "limit": 50}))

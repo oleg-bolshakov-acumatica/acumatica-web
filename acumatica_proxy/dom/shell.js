@@ -163,8 +163,10 @@
     const mode = document.querySelector("#searchOptions");
     if (mode && !visible(mode)) return {state: "search_waiting"};
     const empty = all(area, ".search-failed").some(el => text(el).toUpperCase().includes(options.screen));
+    if (all(area, '[aria-busy="true"], [data-loading="true"]').length ||
+        area.getAttribute("aria-busy") === "true") return {state: "search_waiting"};
     const links = all(area, "a.list-group-item, [role=option][data-screen-id]");
-    return {state: empty ? "not_found" : links.length ? "observed" : "search_waiting", results: links.slice(0, 12).map(el => {
+    const describe = el => {
         const route = el.getAttribute("data-href") || el.getAttribute("href");
         let linked = null;
         try {
@@ -178,6 +180,15 @@
         const path = linked && inside(linked) ? linked.pathname.match(/(?:^|\/)([A-Za-z]{2}\d{4}[A-Za-z0-9]{2})(?:\.aspx)?$/)?.[1] : null;
         const code = el.getAttribute("data-screen-id") || el.getAttribute("data-screenid") || query || path || prefix?.[1];
         return {screen_id: /^[A-Z]{2}[A-Z0-9]{6}$/i.test(code || "") ? code.toUpperCase() : null,
-            caption: prefix ? label.slice(prefix[0].length) : label, point: options.want_point ? point(el) : null};
-    }), truncated: links.length > 12};
+            caption: prefix ? label.slice(prefix[0].length) : label};
+    };
+    const complete = links.length <= 2000;
+    const entries = links.slice(0, 2000).map(el => ({el, ...describe(el)}));
+    const exact = entries.filter(entry => options.by_id ? entry.screen_id === options.screen :
+        entry.caption.trim().toUpperCase() === options.screen);
+    const selected = exact.length ? exact : entries;
+    return {state: empty ? "not_found" : links.length ? "observed" : "search_waiting",
+        exact_count: complete ? exact.length : null, result_count: links.length, truncated: selected.length > 12 || !complete,
+        results: selected.slice(0, 12).map(({el, screen_id, caption}) => ({screen_id, caption,
+            point: options.want_point && complete && exact.length === 1 && el === exact[0].el ? point(el) : null}))};
 })

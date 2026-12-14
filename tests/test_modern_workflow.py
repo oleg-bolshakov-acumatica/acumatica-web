@@ -22,6 +22,7 @@ class FixtureTab:
         self.lock = asyncio.Lock()
         self.input_lock = asyncio.Lock()
         self.browser = self
+        self.read_only_targets = set()
         self.observed_dirty = None
         self.draft = None
         self.lookup = None
@@ -33,6 +34,8 @@ class FixtureTab:
         self.record = None
         self.stored = {}
         self.in_lookup = False
+        self.confirm_template = False
+        self.template_confirmation = False
         self.lookup_reads_before_rows = 0
         self.lookup_reads_before_controls = 0
         self.lookup_search = ""
@@ -81,6 +84,12 @@ class FixtureTab:
             self.in_lookup = True
         elif event == "template":
             self.in_lookup = False
+            if self.confirm_template:
+                self.template_confirmation = True
+            else:
+                self.record.update(template="STANDARD", billing="On Demand")
+        elif event == "proceed":
+            self.template_confirmation = False
             self.record.update(template="STANDARD", billing="On Demand")
         elif event == "save":
             if self.record["id"] == "<NEW>":
@@ -135,14 +144,18 @@ class FixtureModern(Modern):
             tab.refresh_reads_before_record -= 1
             observed = {}
         record = {"Project.ContractCD": observed["id"]} if observed.get("id") else {}
-        dialog = "Project Template" if tab.in_lookup else None
+        dialog = "Project Template" if tab.in_lookup else "Confirm template" if tab.template_confirmation else None
         common = {"state": "unsupported_ui" if tab.classic else "ready",
                   "screen_id": "PM301000", "context": dict(CONTEXT), "record": record, "busy": False,
-                  "dialog": dialog, "dialog_id": "template-picker" if dialog else None,
+                  "dialog": dialog, "dialog_id": ("LoadFromTemplateDialog" if tab.template_confirmation else
+                                                  "template-picker" if dialog else None),
                   "new_record": observed.get("id") == "<NEW>" or (tab.mode == "form" and tab.dirty and
                   observed.get("id") not in tab.stored and not observed.get("template")),
                   "errors": [], "dirty": tab.dirty, "save_enabled": tab.dirty, "save_status": tab.save_status}
         point = lambda name: {"point": {"x": name, "y": 0}}
+        if tab.template_confirmation:
+            common["dialog_detail"] = {"message": "Creation of the project based on the selected template may take time.",
+                                       "actions": [{"name": "Proceed", "label": "Proceed", "enabled": True}]}
         names = {"ContractCD": "id", "Description": "description", "TemplateID": "template", "BillingType": "billing"}
         grid = {"name": "Results", "view": "Results", "container": "", "label": "", "role": "grid"}
         if want == "snapshot":
@@ -154,6 +167,8 @@ class FixtureModern(Modern):
                     "actions": [], "screen_kind": tab.mode}
         if want in ("insert", "save"):
             return {**common, **point(want)}
+        if want == "command" and tab.template_confirmation:
+            return {**common, **point("proceed"), "action": {"name": "Proceed", "scope": "dialog", "aliases": []}}
         if want == "field":
             key = names[options["ref"]["name"]]
             return {**common, **point("lookup" if options["lookup"] else key), "editor": "text", "value": observed[key]}
@@ -213,7 +228,7 @@ class ModernWorkflowTests(unittest.TestCase):
         self.operations = {"get_site_info": self.get_site_info}
         self.operations.update({name: getattr(self.ui, name) for name in (
             "open_screen", "inspect_screen", "new_record", "set_field", "open_lookup", "select_lookup",
-            "select_tab", "save_record")})
+            "select_tab", "save_record", "invoke_action", "wait_for")})
         self.operations.update({name: getattr(self.grids, name) for name in ("read_grid", "filter_grid", "open_record")})
 
     async def get_site_info(self, tab_id, refresh):
@@ -221,6 +236,14 @@ class ModernWorkflowTests(unittest.TestCase):
 
     def tool(self, name, **args):
         return self.runner.run(self.operations[name](**validate_arguments(name, args)))
+
+    def test_project_smoke_replies_to_the_expected_template_confirmation(self):
+        self.tab.confirm_template = True
+        result = create_project(self, SimpleNamespace(base_url=BASE, tenant="Demo", tab_id=self.tab.id,
+                                                     profile=None, project_id="MCP0002", customer=None,
+                                                     template="STANDARD", description="Confirmed fixture"))
+        self.assertEqual(result["state"], "verified")
+        self.assertEqual(self.tab.stored["MCP0002"]["template"], "STANDARD")
 
     def test_create_and_verify_project_from_template_through_public_contract(self):
         result = create_project(self, SimpleNamespace(base_url=BASE, tenant="Demo", tab_id=self.tab.id,
@@ -320,8 +343,12 @@ class ModernWorkflowTests(unittest.TestCase):
     def test_link_from_project_invoices_correlates_ar_document_key(self):
         invoice = {"state": "ready", "screen_id": "AR301000",
                    "record": {"Document.DocType": "Invoice", "Document.RefNbr": "AR101010"}}
-        self.assertEqual(Grid.record_result(invoice, {"ARRefNbr": "AR101010"})["state"], "opened")
-        self.assertEqual(Grid.record_result(invoice, {"ARRefNbr": "AR101011"})["state"],
+        aliases = {"ARRefNbr": "Document.RefNbr"}
+        self.assertEqual(Grid.record_result(invoice, {"ARRefNbr": "AR101010", "DocType": "Invoice"}, aliases)["state"],
+                         "opened")
+        self.assertEqual(Grid.record_result(invoice, {"ARRefNbr": "AR101010"}, aliases)["state"],
+                         "record_context_unverified")
+        self.assertEqual(Grid.record_result(invoice, {"ARRefNbr": "AR101011", "DocType": "Invoice"}, aliases)["state"],
                          "record_context_unverified")
 
     def test_reconciles_save_after_an_interrupted_reply_without_repeating(self):
@@ -416,10 +443,19 @@ class InlineCredentialTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_call_level_login_works_without_a_profile_and_is_not_returned(self):
         tab, training = self.training()
-        result = await training.sign_in_demo(tab.id, username="admin", password="from-the-request")
+        result = await training.sign_in_demo(tab.id, username="admin", password="from-the-request",
+                                             expected_base_url=BASE)
         self.assertEqual(result["state"], "signed_in")
         self.assertEqual(tab.keyboard, [("user", "admin"), ("password", "from-the-request")])
         self.assertNotIn("from-the-request", json_bytes(result).decode())
+
+    async def test_call_level_login_rejects_another_virtual_directory_before_input(self):
+        tab, training = self.training()
+        with self.assertRaises(OperationError) as error:
+            await training.sign_in_demo(tab.id, username="admin", password="fixture",
+                                        expected_base_url="http://example.test:30257/Another/")
+        self.assertEqual(error.exception.details["code"], "training_site_mismatch")
+        self.assertEqual(tab.keyboard, [])
 
     async def test_operator_can_disable_call_level_login(self):
         tab, training = self.training(inline_credentials=False)

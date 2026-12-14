@@ -11,10 +11,11 @@ import sys
 from tempfile import TemporaryDirectory
 from threading import Thread
 import time
+import tomllib
 from types import SimpleNamespace
 import unittest
 
-from acumatica_contract import OperationError, TOOLS, decode_json, json_bytes
+from acumatica_contract import CATALOG, OperationError, TOOLS, decode_json, envelope, json_bytes
 from acumatica_contract.config import Config
 from acumatica_mcp.backend import BackendClient
 from acumatica_proxy.browser import Browser, debug_endpoint
@@ -104,10 +105,14 @@ class ProcessTests(unittest.TestCase):
     def save_settings(self):
         self.config_path.write_text(json.dumps(self.settings), encoding="utf-8")
 
-    def spawn(self, module):
+    def spawn(self, module, *, cwd=ROOT, registration=None):
+        command = [sys.executable, "-m", module, "--config", str(self.config_path)]
+        env = os.environ.copy()
+        if registration:
+            command = [sys.executable, *registration["args"]]
+            env.update(registration.get("env", {}))
         process = subprocess.Popen(
-            [sys.executable, "-m", module, "--config", str(self.config_path)],
-            cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            command, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
         self.addCleanup(self.stop, process)
         return process
@@ -139,8 +144,8 @@ class ProcessTests(unittest.TestCase):
         detail = process.stderr.read().decode(errors="replace") if process.poll() is not None else "timed out"
         self.fail(f"Backend did not start: {detail}")
 
-    def facade(self):
-        process = self.spawn("acumatica_mcp")
+    def facade(self, **options):
+        process = self.spawn("acumatica_mcp", **options)
         replies = Queue()
 
         def read():
@@ -188,6 +193,38 @@ class ProcessTests(unittest.TestCase):
         self.backend()
         self.assertIn("chrome", self.tool(facade, "list_sites"))
 
+    @unittest.skipUnless(os.name == "nt", "Windows PowerShell is required")
+    def test_two_workspace_registrations_share_one_backend(self):
+        facades = {}
+        for client in ("claude", "codex"):
+            workspace = self.directory / client
+            workspace.mkdir()
+            powershell = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                          str(ROOT / "deploy" / "Install-Workspace.ps1"), "-Workspace", str(workspace), "-Client", client]
+            installed = subprocess.run([*powershell, "-SharedBackendConfig", str(self.config_path)],
+                                       capture_output=True, timeout=30)
+            self.assertEqual(installed.returncode, 0, installed.stderr.decode(errors="replace"))
+            if client == "codex":
+                registries = tomllib.loads((workspace / ".codex/config.toml").read_text())["mcp_servers"]
+            else:
+                registries = json.loads((workspace / ".mcp.json").read_text())["mcpServers"]
+            registration = registries["acumatica-site-mcp"]
+            self.assertIn("web-proxy/.local/facade.json", registration["args"])
+            self.assertFalse((workspace / "web-proxy/.local/backend.token").exists())
+            facade = self.facade(cwd=workspace, registration=registration)
+            if client == "claude":
+                facade("initialize", {"protocolVersion": "2025-11-25"})
+                catalog = facade("tools/list")["result"]["tools"]
+            else:
+                catalog = facade("tools/list", {"_meta": MODERN})["result"]["tools"]
+            self.assertEqual(catalog, list(TOOLS.values()))
+            self.assertEqual(self.tool(facade, "list_sites", modern=client == "codex")["error"]["code"],
+                             "backend_unavailable")
+            facades[client] = facade
+        self.backend()
+        for client, facade in facades.items():
+            self.assertIn("sites", self.tool(facade, "list_sites", modern=client == "codex"))
+
     def test_request_console_uses_only_request_metadata(self):
         self.settings["request_log"] = "normal"
         self.save_settings()
@@ -215,6 +252,43 @@ class ProcessTests(unittest.TestCase):
         self.assertEqual(facade("tools/list", {"_meta": bad})["error"]["code"], -32022)
         (self.directory / "token").write_text(secrets.token_urlsafe(32), encoding="ascii")
         self.assertEqual(self.tool(facade, "list_sites", modern=True)["error"]["code"], "backend_auth_failed")
+
+    def test_scoped_backend_errors_are_forwarded_in_both_protocols(self):
+        examples = (
+            {"code": "control_unavailable", "fallback": "read_visible, then press_control"},
+            {"code": "ambiguous_control", "candidates": [{"name": "Apply", "container": "RightPanel"}]},
+            {"code": "manual_dialog", "dialog_detail": {"message": "Continue?", "actions": [{"name": "Cancel"}]}},
+        )
+        pending = iter(examples * 2)
+
+        class FixtureBackend(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def send_envelope(self, **data):
+                body = json_bytes(envelope(**data))
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                self.send_envelope(catalog=CATALOG)
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.send_envelope(error={"message": "Fixture state", "outcome": "not_applied", **next(pending)})
+
+        backend = ThreadingHTTPServer(("127.0.0.1", self.settings["port"]), FixtureBackend)
+        self.addCleanup(backend.server_close)
+        Thread(target=backend.serve_forever, daemon=True).start()
+        self.addCleanup(backend.shutdown)
+        facade = self.facade()
+        facade("initialize", {"protocolVersion": "2025-11-25"})
+        for modern in (False, True):
+            for expected in examples:
+                error = self.tool(facade, "list_sites", modern=modern)["error"]
+                self.assertEqual({key: error[key] for key in expected}, expected)
 
     def test_site_flow_over_local_cdp(self):
         profile = self.directory / "fixture-profile"
@@ -440,16 +514,28 @@ class ProcessTests(unittest.TestCase):
             feature_tab = facade.tool("open_site", url=feature_url)["tab_id"]
             for enabled in (True, False):
                 args = {"tab_id": feature_tab, "screen_id": "CS100000"}
-                facade.tool("invoke_action", **args, command="Modify")
+                feature = facade.tool("inspect_screen", tab_id=feature_tab)
+                facade.tool("invoke_action", **args, command="Modify", screen_ref=feature["ref"])
                 pending = facade.tool("inspect_screen", tab_id=feature_tab, target={"kind": "fields"})
                 fields = {item["name"]: item for item in pending["fields"]}
                 self.assertEqual(fields["Status"]["value"], "Pending Activation")
                 facade.tool("set_field", tab_id=feature_tab, field_ref=control(pending, fields["Construction"]), value=enabled)
-                facade.tool("invoke_action", **args, command="Enable")
+                facade.tool("invoke_action", **args, command="Enable", screen_ref=pending["ref"])
                 reloaded = facade.tool("open_screen", **args, refresh=True, detail="full")
                 fields = {item["name"]: item for item in reloaded["fields"]}
                 self.assertEqual(fields["Status"]["value"], "Validated")
                 self.assertIs(fields["Construction"]["value"], enabled)
+            visible = facade.tool("read_visible", tab_id=tab_id, scope="container", container="CustomArea")
+            self.assertNotIn("sensitive-dom-fixture", json.dumps(visible))
+            self.assertNotIn("sensitive-dom-fixture", json.dumps(facade.tool("inspect_screen", tab_id=tab_id)))
+            editor = next(item for item in visible["controls"] if item["label"] == "Custom note")
+            result = facade.tool("set_field", tab_id=tab_id, visible_editor=True, value="Fixture text",
+                                 field_ref={**visible["ref"], "label": editor["label"], "role": editor["editor_role"],
+                                            "container": editor["container"]})
+            self.assertEqual((result["state"], result["path"]), ("updated", "fallback"))
+            pressed = facade.tool("press_control", **tab_args, label="Show Details", role="button",
+                                  container="CustomArea", record_ref=visible["record_ref"])
+            self.assertEqual((pressed["state"], pressed["dialog"]), ("observed_transition", "Details"))
 
     def start_chrome(self, profile, url):
         chrome = subprocess.Popen(

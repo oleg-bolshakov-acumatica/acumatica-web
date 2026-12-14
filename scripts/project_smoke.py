@@ -103,8 +103,24 @@ def create_project(session, args):
         current = inspect(session, tab)
     template = field(current, "TemplateID")
     template_id = choose_key(session, tab, template, args.template)
-    must(session.tool("select_lookup", tab_id=tab, field_ref=template["ref"], key=template_id), "updated", "unchanged")
+    selected = must(session.tool("select_lookup", tab_id=tab, field_ref=template["ref"], key=template_id),
+                    "updated", "unchanged", "dialog_open")
+    if selected["state"] == "dialog_open":
+        dialog = selected["screen"].get("dialog_detail") or {}
+        expected = ((selected["screen"].get("dialog_id") or "").casefold().endswith("loadfromtemplatedialog") or
+                    "creation of the project based on the selected template" in dialog.get("message", "").casefold())
+        replies = [button for button in dialog.get("actions", []) if button.get("enabled") and
+                   button.get("label", "").casefold() == "proceed"]
+        if not expected or len(replies) != 1:
+            raise OperationError("project_template_confirmation_unverified", "Inspect the unexpected template dialog.")
+        outcome = session.tool("invoke_action", tab_id=tab, screen_id=selected["screen"]["screen_id"], scope="dialog",
+                               command=replies[0]["label"], screen_ref=selected["screen"]["ref"],
+                               **({"record_ref": selected["screen"]["record_ref"]} if selected["screen"].get("record_ref") else {}))
+        must(outcome, "observed_transition", "action_dispatched", "action_unconfirmed")
+        must(session.tool("wait_for", tab_id=tab, condition={"kind": "dialog_closed"}), "met")
     current = inspect(session, tab)
+    if field(current, "TemplateID")["value"] != template_id:
+        raise OperationError("project_template_unverified", "Read the applied template before editing or saving the draft.")
     description = field(current, "Description")
     marker = args.description or "MCP template test " + datetime.now(timezone.utc).isoformat(timespec="seconds")
     must(session.tool("set_field", tab_id=tab, field_ref=description["ref"], value=marker), "updated", "unchanged")

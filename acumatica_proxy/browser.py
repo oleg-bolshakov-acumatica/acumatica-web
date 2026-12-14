@@ -192,6 +192,7 @@ class Browser:
         self.state = "not_checked"
         self.unconfirmed_connection = None
         self.tabs = {}
+        self.read_only_targets = set()
         self.connect_lock = asyncio.Lock()
         self.inventory_lock = asyncio.Lock()
         self.input_lock = asyncio.Lock()
@@ -206,6 +207,7 @@ class Browser:
                 tab.network.clear()
                 tab.notify_lifecycle()
         elif method == "Target.targetDestroyed":
+            self.read_only_targets.discard(params.get("targetId"))
             tab = self.tabs.pop(params.get("targetId"), None)
             if tab is not None:
                 tab.notify_lifecycle()
@@ -274,6 +276,8 @@ class Browser:
             if self.cdp is not None:
                 await self.cdp.close()
                 self.tabs.clear()
+            if self.endpoint != endpoint:
+                self.read_only_targets.clear()
             self.state = "connecting"
             try:
                 async with asyncio.timeout(timeout):
@@ -315,6 +319,7 @@ class Browser:
             response = await self.cdp.call("Target.getTargets")
             targets = {info["targetId"]: info for info in response["targetInfos"]
                        if info["type"] == "page"}
+            self.read_only_targets.intersection_update(targets)
             self.tabs = {key: tab for key, tab in self.tabs.items() if key in targets}
             inventory = []
             for key, info in targets.items():

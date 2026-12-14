@@ -4,6 +4,7 @@ param([Parameter(Mandatory)] [string] $Workspace)
 # Verifies a delivered workspace without starting Chrome or the backend.
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'Delivery-Hash.ps1')
 $root = (Get-Item -LiteralPath (Resolve-Path -LiteralPath $Workspace).Path).FullName
 $failures = New-Object System.Collections.Generic.List[string]
 function Fail([string] $Message) { $script:failures.Add($Message) }
@@ -15,8 +16,7 @@ $ledger = Get-Content -LiteralPath $ledgerPath -Raw -Encoding UTF8 | ConvertFrom
 foreach ($property in $ledger.files.PSObject.Properties) {
     $path = Join-Path $root ($property.Name -replace '/', '\')
     if (-not [System.IO.File]::Exists($path)) { Fail "missing: $($property.Name)"; continue }
-    $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
-    if ($hash -ne $property.Value) { Fail "edited locally: $($property.Name)" }
+    if (-not (Test-DeliveryHash $path $property.Value)) { Fail "edited locally: $($property.Name)" }
 }
 
 # Registration uses relative paths only and names the facade.

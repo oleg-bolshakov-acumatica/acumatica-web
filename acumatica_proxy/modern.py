@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import nullcontext
 from time import perf_counter
 from urllib.parse import urljoin, urlencode
 from uuid import uuid4
@@ -13,7 +14,7 @@ SCRIPT = (DOM / "modern.js").read_text(encoding="utf-8")
 CONTEXT = ("tenant", "company", "branch")
 IDENTITY = ("name", "view", "container", "label", "role")
 TRANSIENT = {"cdp_command_failed", "page_evaluation_failed", "chrome_timeout"}
-TERMINAL = {"login_required", "unsaved_changes", "access_denied", "unsupported_ui", "manual_dialog"}
+TERMINAL = {"login_required", "unsaved_changes", "access_denied", "unsupported_ui", "manual_dialog", "tab_site_changed"}
 # Commands that release documents, start mass processing, or remove or void data. The backend refuses them unless the
 # operator lists the command in action_policy.allow. Every other rendered command is dispatched through its toolbar.
 RESTRICTED_COMMANDS = {"delete", "deleteall", "release", "releaseall", "process", "processall", "void", "voiddocument",
@@ -101,14 +102,13 @@ class Modern:
             self.keys[screen_id(screen)] = fields
         policy = config.data.get("action_policy", {})
         self.profile = policy.get("profile", DEFAULT_PROFILE) if isinstance(policy, dict) else None
-        if self.profile not in PROFILES:
+        if not isinstance(self.profile, str) or self.profile not in PROFILES:
             raise ValueError("action_policy.profile must be read_only, edit, edit_and_process, or full.")
         if (not isinstance(policy, dict) or set(policy) - {"allow", "deny", "profile"} or not all(
                 isinstance(policy.get(kind, []), list) and all(isinstance(item, str) and 1 <= len(item) <= 256
                                                                 for item in policy.get(kind, []))
                 for kind in ("allow", "deny"))):
             raise ValueError("action_policy must list command names under allow and deny.")
-        self.read_only_tabs = set()
         self.allowed_commands = ({command_token(item) for item in policy.get("allow", [])} |
                                  PROFILES[self.profile])
         self.denied_commands = {command_token(item) for item in policy.get("deny", [])}
@@ -137,8 +137,11 @@ class Modern:
             raise OperationError("screen_unavailable", "Wait for the Modern UI screen to finish loading.")
         return result
 
-    async def snapshot(self, tab, base, target=None):
-        data = await self.read(tab, base, "snapshot", **({"target": target} if target else {}))
+    async def snapshot(self, tab, base, target=None, *, visible_editor=None):
+        options = {"target": target} if target else {}
+        if visible_editor:
+            options["visible_editor"] = visible_editor
+        data = await self.read(tab, base, "snapshot", **options)
         core = {"tab_id": tab.id, "base_url": base, "screen_id": data.get("screen_id")}
         key = self.record_key(data)
         context = data.get("context", {})
@@ -150,19 +153,20 @@ class Modern:
             if (changed_site_or_screen or data["state"] in {"login_required", "access_denied", "unsupported_ui"}
                     or (settled and (draft["context"] != context or changed_record))):
                 tab.draft = draft = None
-        if not settled or (draft and draft["key"] is not None and not key and not data.get("new_record")):
+        if (data["state"] != "ready" or data.get("busy") or
+                (draft and draft["key"] is not None and not key and not data.get("new_record"))):
             draft = None
         shared = None
         if data.get("state") == "ready" and core["screen_id"]:
             # One reference per result. A control reference is this plus the control's name, view or container.
-            shared = {"tab_id": tab.id, "screen_id": core["screen_id"]}
+            shared = {**core, "context": {name: context.get(name) for name in CONTEXT}}
             if key:
                 shared["record_key"] = key
             if draft:
                 shared["draft_id"] = draft["id"]
         draft_key = {name: "<NEW>" for name in self.key_fields(data)} if draft else None
         key_for_save = key or draft_key
-        if key_for_save and data.get("modern", data["state"] == "ready") and not data.get("dialog"):
+        if key_for_save and data.get("modern", data["state"] == "ready"):
             record_ref = {**core, "key": key_for_save, **{name: context.get(name) for name in CONTEXT}}
             if draft:
                 record_ref["draft_id"] = draft["id"]
@@ -205,26 +209,25 @@ class Modern:
             return observed
         return None
 
-    def check_command(self, tab_id, command, scope="form"):
+    def check_command(self, tab_id, command, scope="form", *, tab=None, aliases=()):
         token = command_token(command)
+        tokens = {token, *(command_token(alias) for alias in aliases)}
         safe = READ_SAFE_DIALOG_REPLIES if scope == "dialog" else READ_SAFE_COMMANDS
-        if self.read_only(tab_id) and token not in safe:
-            self.require_write(tab_id)
-        if token in self.denied_commands or (token in RESTRICTED_COMMANDS and token not in self.allowed_commands):
+        if tab is not None and (scope not in ("form", "dialog") or token not in safe):
+            self.require_write(tab_id, tab)
+        if self.denied_commands & tokens or (RESTRICTED_COMMANDS & tokens and not self.allowed_commands & tokens):
             raise OperationError("action_restricted", "The operator policy does not allow this command. "
                                  "Report it to the user instead of looking for another path.")
 
-    def read_only(self, tab_id):
-        return self.profile == "read_only" or tab_id in self.read_only_tabs
-
-    def require_write(self, tab_id):
-        if self.read_only(tab_id):
+    def require_write(self, tab_id, tab=None):
+        if self.profile == "read_only" or (tab is not None and tab.target_id in tab.browser.read_only_targets):
             raise OperationError("read_only_tab", "This tab is read-only. Report the needed change to the user "
                                  "instead of looking for another path.")
 
     async def set_tab_mode(self, tab_id, mode):
-        self.tab(tab_id)
-        self.read_only_tabs.add(tab_id)
+        tab = self.tab(tab_id)
+        async with tab.lock:
+            tab.browser.read_only_targets.add(tab.target_id)
         return {"tab_id": tab_id, "state": "read_only", "mode": mode}
 
     @staticmethod
@@ -255,10 +258,13 @@ class Modern:
             raise OperationError("control_unavailable", f"The {name} control is unavailable or covered.")
         return data["point"]
 
-    def guard_reference(self, tab, base, before, ref):
+    def guard_reference(self, tab, base, before, ref, *, for_write=False):
         current_key = self.record_key(before)
         blank_key = ref.get("record_key") is None and current_key and set(current_key.values()) == {"<NEW>"}
+        context = {name: before["context"].get(name) for name in CONTEXT}
         if (ref["tab_id"] != tab.id or ref.get("base_url") not in (None, base)
+                or ("context" in ref and ref["context"] != context)
+                or (for_write and (ref.get("base_url") != base or ref.get("context") != context))
                 or ref["screen_id"] != before["screen_id"]
                 or (ref.get("record_key") != current_key and not blank_key)
                 or ref.get("draft_id") != (tab.draft["id"] if tab.draft else None)):
@@ -279,7 +285,9 @@ class Modern:
                     if error.details["code"] not in TRANSIENT:
                         raise
                 else:
-                    if (allow_terminal and last["state"] in TERMINAL) or done(last):
+                    if allow_terminal and last["state"] in TERMINAL:
+                        return last, False
+                    if done(last):
                         return last, True
                 await asyncio.sleep(min(interval, max(0, deadline - asyncio.get_running_loop().time())))
                 interval = min(interval * 1.5, 0.3)
@@ -289,15 +297,17 @@ class Modern:
             if phase:
                 metrics.elapsed(phase, start)
 
-    async def inspect_screen(self, tab_id, target=None):
+    async def inspect_screen(self, tab_id, target=None, *, locked=False):
         tab = self.tab(tab_id)
-        async with tab.lock:
+        async with nullcontext() if locked else tab.lock:
             base = await self.current_base(tab)
             return await self.snapshot(tab, base, target)
 
-    async def press_control(self, tab_id, screen_id, label, role=None, container=None, record_ref=None, expect=None):
+    async def press_control(self, tab_id, screen_id, label, role=None, container=None, record_ref=None, expect=None,
+                            screen_ref=None):
         """Fallback: click one visible control of the active dialog or screen by its caption, with the same guards."""
-        result = await self.invoke_action(tab_id, screen_id, label, "visible", container, record_ref, expect, role)
+        result = await self.invoke_action(tab_id, screen_id, label, "visible", container, record_ref, expect,
+                                          role=role, screen_ref=screen_ref)
         return {**result, "path": "fallback"}
 
     async def read_visible(self, tab_id, scope="screen", container=None):
@@ -318,10 +328,11 @@ class Modern:
                 raise OperationError("container_not_found", "No visible container has that id or name.")
             return {"tab_id": tab_id, "state": "visible_read", "screen_id": before["screen_id"],
                     "dialog": before.get("dialog"), "text": data["text"], "controls": data["controls"],
+                    "ref": before["ref"], "record_ref": before["record_ref"],
                     "truncated": data["truncated"], "coverage": "rendered_in_scope"}
 
     async def invoke_action(self, tab_id, screen_id, command, scope="form", container=None, record_ref=None,
-                            expect=None, role=None):
+                            expect=None, role=None, screen_ref=None):
         screen_id = screen_id.upper()
         self.check_command(tab_id, command, scope)
         if scope == "grid" and not container:
@@ -339,11 +350,16 @@ class Modern:
                 raise OperationError("action_scope_required", "Supply the observed record reference.")
             if before["record_ref"] != record_ref:
                 raise OperationError("record_context_changed", "Inspect the intended screen and supply its current record reference.")
+            if screen_ref is not None:
+                self.guard_reference(tab, base, before, screen_ref, for_write=True)
+            elif record_ref is None:
+                raise OperationError("action_scope_required", "Supply the observed shared screen reference as screen_ref.")
 
             async def read():
                 return await self.read(tab, base, "command", screen=screen_id, expectedContext=before["context"],
                                        expectedKey=self.record_key(before), command=command, scope=scope,
-                                       container=container, role=role)
+                                       container=container, role=role, expectedDialog=before.get("dialog"),
+                                       expectedDialogId=before.get("dialog_id"))
 
             choice = await read()
             self.require_ready(choice, allow_dialog=scope in ("dialog", "visible"))
@@ -363,34 +379,59 @@ class Modern:
                         raise
                     await asyncio.sleep(0.4)
                     choice = await read()
+            resolved = choice.get("action")
+            if not resolved:
+                raise OperationError("control_unavailable", "The resolved command has no rendered identity.")
+            self.check_command(tab_id, resolved["name"], resolved["scope"], tab=tab, aliases=resolved["aliases"])
             output = {"tab_id": tab_id, "screen_id": screen_id, "command": command}
             wanted = None
             if expect:
-                wanted = (command_token(expect["field"]), self.expected_value(expect["value"]))
+                wanted = (expect["field"], self.expected_value(expect["value"]))
+            prior_field = self.find_field(before, wanted[0]) if wanted else None
+            can_confirm = prior_field is not None and self.expected_value(prior_field["value"]) != wanted[1]
+
+            def same_record(item):
+                return (item.get("screen_id") == screen_id and item.get("context") == before["context"]
+                        and self.record_key(item) == self.record_key(before)
+                        and (item.get("ref") or {}).get("draft_id") == (before.get("ref") or {}).get("draft_id"))
+
+            def expectation_met(item):
+                if not can_confirm or not same_record(item) or item.get("dialog") or item.get("busy") or tab.network:
+                    return False
+                observed = self.find_field(item, wanted[0])
+                return (observed is not None and field_key(observed) == field_key(prior_field)
+                        and self.expected_value(observed["value"]) == wanted[1])
 
             def transition(item):
-                if wanted:
-                    return self.has_value(item, *wanted)
+                if wanted and can_confirm:
+                    return item["state"] == "ready" and (
+                        not same_record(item) or item.get("dialog") != before.get("dialog") or
+                        item.get("errors") != before["errors"] or expectation_met(item))
                 return bool(item.get("dialog") != before.get("dialog") or item.get("errors") != before["errors"] or
                             item.get("screen_id") != screen_id or item.get("record_ref") != before["record_ref"] or
                             changed_fields(before, item) or grid_changes(before, item) or
                             item.get("save_enabled") != before["save_enabled"])
 
             try:
+                if wanted and can_confirm:
+                    await tab.observe_network()
                 await tab.click(point)
                 after, observed = await self.wait(lambda: self.snapshot(tab, base), transition,
                                                   seconds=10 if wanted else 2.5)
             except OperationError:
                 return {**output, "state": "action_unconfirmed", "outcome": "unknown"}
+            if after and after["state"] in TERMINAL:
+                return {**output, "state": after["state"], "outcome": "unknown", "screen": compact(after)}
             if not observed or not after:
                 return {**output, "state": "expectation_not_observed" if wanted else "action_dispatched",
                         "outcome": "unknown"}
             if after.get("errors") and after["errors"] != before["errors"]:
                 return {**output, "state": "validation_failed", "errors": after["errors"]}
+            confirmed = expectation_met(after)
             grids = grid_changes(before, after)
             added = [index for grid in grids for index in grid.get("added_indexes", [])]
-            return {**output, "state": "confirmed" if wanted else "observed_transition",
-                    **({} if wanted else {"outcome": "unknown"}),
+            return {**output, "state": "confirmed" if confirmed else "observed_transition",
+                    **({} if confirmed else {"outcome": "unknown"}),
                     "observed_screen_id": after.get("screen_id"), "dialog": after.get("dialog"),
                     "dialog_detail": after.get("dialog_detail"),
                     "changed_fields": changed_fields(before, after)[:12],
@@ -415,7 +456,7 @@ class Modern:
                 raise OperationError("invalid_arguments", "field_value needs field and value.")
             if kind == "grid_rows" and not ({"at_least", "equals"} & condition.keys()):
                 raise OperationError("invalid_arguments", "grid_rows needs at_least or equals.")
-            token = command_token(condition.get("field", ""))
+            field_name = condition.get("field", "")
             value = self.expected_value(condition.get("value"))
 
             def rows_met(data):
@@ -427,7 +468,7 @@ class Modern:
                 if data["state"] != "ready":
                     return False
                 if kind == "field_value":
-                    return self.has_value(data, token, value)
+                    return not data.get("busy") and not tab.network and self.has_value(data, field_name, value)
                 if kind == "dialog_open":
                     return bool(data.get("dialog"))
                 if kind == "dialog_closed":
@@ -448,27 +489,35 @@ class Modern:
             if kind == "grid_rows":
                 output["rows"] = self.grid_rows(result, condition)
             if kind == "field_value":
-                observed_field = next((field for field in result.get("fields", []) if token in {
-                    command_token(field["name"]), command_token(field["view"] + field["name"])}), None)
+                observed_field = self.find_field(result, field_name)
                 output["observed_value"] = observed_field["value"] if observed_field else None
             return output
 
     @staticmethod
     def expected_value(value):
+        if value is None:
+            return ""
         return value if isinstance(value, bool) else str(value).strip().casefold()
 
-    def has_value(self, data, token, value):
-        for field in data.get("fields", []):
-            names = {command_token(field["name"]), command_token(field["view"] + field["name"]),
-                     command_token(field["name"].rsplit(".", 1)[-1])}
-            if token in names:
-                return self.expected_value(field["value"]) == value
-        return False
+    @staticmethod
+    def find_field(data, name):
+        wanted = name.strip().casefold()
+        fields = data.get("fields", [])
+        if "." in wanted:
+            matches = [item for item in fields if wanted in
+                       {item["name"].casefold(), (item["view"] + "." + item["name"]).casefold()}]
+        else:
+            matches = [item for item in fields if item["name"].rsplit(".", 1)[-1].casefold() == wanted]
+        return matches[0] if len(matches) == 1 else None
 
-    async def select_tab(self, tab_id, screen_id, tab_name, container=None):
+    def has_value(self, data, name, value):
+        field = self.find_field(data, name)
+        return field is not None and self.expected_value(field["value"]) == value
+
+    async def select_tab(self, tab_id, screen_id, tab_name, container=None, *, locked=False):
         screen_id = screen_id.upper()
         tab = self.tab(tab_id)
-        async with tab.lock:
+        async with nullcontext() if locked else tab.lock:
             base = await self.current_base(tab)
             before = await self.snapshot(tab, base, {"kind": "tabs", "limit": 1})
             self.require_ready(before)
@@ -604,6 +653,7 @@ class Modern:
     async def insert_record(self, tab_id):
         tab = self.tab(tab_id)
         async with tab.lock:
+            self.require_write(tab_id, tab)
             base = await self.current_base(tab)
             before = await self.snapshot(tab, base)
             self.require_ready(before)
@@ -617,8 +667,13 @@ class Modern:
                                       expectedContext=before["context"], expectedKey=self.record_key(before),
                                       allowGrid=before["screen_kind"] == "grid")
             point = self.require_point(command, "form Insert")
+            action = command.get("action") or {"name": "Insert", "scope": "form", "aliases": []}
+            self.check_command(tab_id, action["name"], action["scope"], tab=tab, aliases=action["aliases"])
             prior_tabs = {candidate.target_id for candidate, _ in await tab.browser.targets()}
-            await tab.click(point)
+            try:
+                await tab.click(point)
+            except OperationError:
+                return {"tab_id": tab.id, "state": "new_record_unconfirmed", "outcome": "unknown"}
 
             deadline = asyncio.get_running_loop().time() + 8
             while asyncio.get_running_loop().time() < deadline:
@@ -643,17 +698,18 @@ class Modern:
                 await asyncio.sleep(0.25)
             return {"tab_id": tab.id, "state": "new_record_unconfirmed", "outcome": "unknown"}
 
-    async def field_target(self, tab, base, before, field_ref, *, lookup=False):
+    async def field_target(self, tab, base, before, field_ref, *, lookup=False, for_write=False, visible_editor=False):
         self.require_ready(before)
-        guard = self.guard_reference(tab, base, before, field_ref)
-        return await self.read(tab, base, "field", ref=field_ref, lookup=lookup, **guard)
+        guard = self.guard_reference(tab, base, before, field_ref, for_write=for_write)
+        return await self.read(tab, base, "field", ref=field_ref, lookup=lookup, visible_editor=visible_editor, **guard)
 
     @staticmethod
     def field_entry(data, field_ref):
         candidates = [item for item in data.get("fields", []) if is_control(item, field_ref)]
         return candidates[0] if len(candidates) == 1 else None
 
-    async def finish_edit(self, tab, base, before, ref, expected, *, key_edit=False, ignore_dialog=None):
+    async def finish_edit(self, tab, base, before, ref, expected, *, key_edit=False, ignore_dialog=None,
+                          visible_editor=False):
         prior = None
         seen_dialog = None
         known = {ignore_dialog, (before.get("dialog"), before.get("dialog_id"))}
@@ -689,11 +745,14 @@ class Modern:
             prior = signature
             return stable
 
-        result, settled = await self.wait(lambda: self.snapshot(tab, base), accepted)
+        async def sample():
+            return await self.snapshot(tab, base, visible_editor=ref) if visible_editor else await self.snapshot(tab, base)
+
+        result, settled = await self.wait(sample, accepted)
         if result is None:
             raise OperationError("edit_unconfirmed", "The screen did not return after the input.", "unknown")
         if result["state"] in TERMINAL:
-            return result
+            return {**result, "outcome": "unknown"}
         changes = changed_fields(before, result)
         if settled and key_edit and tab.draft:
             tab.draft["key"] = self.record_key(result)
@@ -703,30 +762,40 @@ class Modern:
         state = ("validation_failed" if result.get("errors") and result["errors"] != before.get("errors")
                  else "dialog_open" if dialog_open else "updated" if settled else "edit_unconfirmed")
         return {"tab_id": tab.id, "state": state, "changed_fields": changes,
+                **({"outcome": "unknown"} if state == "edit_unconfirmed" else {}),
+                **({"path": "fallback"} if visible_editor else {}),
                 "validation": result.get("errors", []), "screen": compact(result)}
 
-    async def set_field(self, tab_id, field_ref, value):
+    async def set_field(self, tab_id, field_ref, value, visible_editor=False):
         self.require_write(tab_id)
+        if visible_editor and (field_ref["role"] != "textbox" or not field_ref["label"] or field_ref["name"]):
+            raise OperationError("invalid_arguments", "Use the exact editor label and role textbox without a technical name.")
         tab = self.tab(tab_id)
         async with tab.lock:
+            self.require_write(tab_id, tab)
             base = await self.current_base(tab)
-            before = await self.snapshot(tab, base)
+            before = (await self.snapshot(tab, base, visible_editor=field_ref) if visible_editor
+                      else await self.snapshot(tab, base))
             await tab.observe_network()
-            target = await self.field_target(tab, base, before, field_ref)
+            target = await self.field_target(tab, base, before, field_ref, for_write=True, visible_editor=visible_editor)
             self.require_ready(target)
-            if target.get("editor_kind") == "choice" and isinstance(value, str):
+            if not visible_editor and target.get("editor_kind") == "choice" and isinstance(value, str):
                 return await self.select_field_choice(tab, base, before, field_ref, value)
             point = self.require_point(target, "field")
             editor = target.get("editor", "").lower()
+            identity_ref = target.get("identity", field_ref)
             key_edit = bool(tab.draft and any(name.casefold() in
-                            (field_ref["name"].casefold(), (field_ref["view"] + "." + field_ref["name"]).casefold())
+                            (identity_ref["name"].casefold(), (identity_ref["view"] + "." + identity_ref["name"]).casefold())
                             for name in self.key_fields(before)))
             if editor == "checkbox":
                 if type(value) is not bool:
                     raise OperationError("invalid_field_value", "Pass a boolean for this checkbox.")
                 if target["value"] == value:
                     return {"tab_id": tab.id, "state": "unchanged", "changed_fields": [], "screen": compact(before)}
-                await tab.click(point)
+                try:
+                    await tab.click(point)
+                except OperationError as error:
+                    raise OperationError.from_details({**error.details, "outcome": "unknown"}) from error
                 expected = value
             elif editor in ("text", "search", "number", "tel", "email", "url", "textarea", "div", "span"):
                 if type(value) is bool:
@@ -739,12 +808,15 @@ class Modern:
                 try:
                     await tab.enter_text(point, "" if value is None else str(value))
                     await tab.key("Tab")
-                    return await self.finish_edit(tab, base, before, field_ref, expected, key_edit=key_edit)
+                    return await self.finish_edit(tab, base, before, field_ref, expected, key_edit=key_edit,
+                                                  visible_editor=visible_editor)
+                except OperationError as error:
+                    raise OperationError.from_details({**error.details, "outcome": "unknown"}) from error
                 finally:
                     if key_edit and tab.draft:
                         tab.draft["key_pending"] = False
             else:
-                raise OperationError("unsupported_editor", "Use the field's lookup or edit it in Chrome.")
+                raise OperationError("unsupported_editor", "Use a supported editor or the field's lookup.")
             return await self.finish_edit(tab, base, before, field_ref, expected)
 
     async def select_field_choice(self, tab, base, before, ref, value):
@@ -765,26 +837,31 @@ class Modern:
                                  candidates=(target or {}).get("candidates", []))
         if target.get("selected"):
             return {"tab_id": tab.id, "state": "unchanged", "changed_fields": [], "screen": compact(before)}
-        if target.get("native"):
-            if target["index"] > 40:
-                raise OperationError("field_option_unresolved", "Use the native picker for this distant option.")
-            await tab.choose_native(target["point"], target["index"])
-        else:
-            await tab.click(target["point"])
+        if target.get("native") and target["index"] > 40:
+            raise OperationError("field_option_unresolved", "Use the native picker for this distant option.")
+        try:
+            if target.get("native"):
+                await tab.choose_native(target["point"], target["index"])
+            else:
+                await tab.click(target["point"])
+        except OperationError as error:
+            raise OperationError.from_details({**error.details, "outcome": "unknown"}) from error
         return await self.finish_edit(tab, base, before, ref, target["display"])
 
     async def begin_lookup(self, tab, base, field_ref, key=None):
         before = await self.snapshot(tab, base)
 
         async def read():
-            return await self.read(tab, base, "lookup", screen=field_ref["screen_id"], key=key)
+            return await self.read(tab, base, "lookup", screen=field_ref["screen_id"], key=key,
+                                   expectedKey=self.record_key(before), expectedContext=before["context"])
 
         if before.get("dialog") and tab.lookup and tab.lookup["ref"] == field_ref and tab.lookup["base"] == base:
+            self.guard_reference(tab, base, before, field_ref, for_write=key is not None)
             current = await read()
             if (current.get("dialog"), current.get("dialog_id")) == tab.lookup["dialog"]:
                 return tab.lookup["before"], current
         await tab.observe_network()
-        target = await self.field_target(tab, base, before, field_ref, lookup=True)
+        target = await self.field_target(tab, base, before, field_ref, lookup=True, for_write=key is not None)
         await tab.click(self.require_point(target, "lookup button"))
         opened, confirmed = await self.wait(read, lambda data: data.get("lookup_present") and data.get("dialog"),
                                             seconds=4, phase="lookup_dialog_ms")
@@ -797,7 +874,8 @@ class Modern:
 
     async def lookup_rows(self, tab, base, opened, key=None):
         async def observe():
-            result = await self.read(tab, base, "lookup", screen=opened["screen_id"], key=key)
+            result = await self.read(tab, base, "lookup", screen=opened["screen_id"], key=key,
+                                     expectedKey=self.record_key(opened), expectedContext=opened["context"])
             self.require_ready(result, allow_dialog=True)
             if (result.get("dialog"), result.get("dialog_id")) != (opened.get("dialog"), opened.get("dialog_id")):
                 raise OperationError("lookup_context_changed", "Inspect the active selector dialog.")
@@ -827,8 +905,10 @@ class Modern:
         self.require_write(tab_id)
         tab = self.tab(tab_id)
         async with tab.lock:
+            self.require_write(tab_id, tab)
             base = await self.current_base(tab)
             before, opened = await self.begin_lookup(tab, base, field_ref, key)
+            self.guard_reference(tab, base, before, field_ref, for_write=True)
             result, observe = await self.lookup_rows(tab, base, opened, key)
             if not (result.get("matches") or result.get("search_point")):
                 # The first rendered rows can precede the key cells and the search input.
@@ -857,8 +937,11 @@ class Modern:
                     raise OperationError("lookup_key_not_found", "The selector search reported no results for the supplied key.")
             if result["matches"] != 1:
                 raise OperationError("ambiguous_lookup_key", "The lookup contains multiple exact matches.")
-            await tab.click(self.require_point(result, "lookup result", allow_dialog=True),
-                            count=2 if result.get("double") else 1)
+            point = self.require_point(result, "lookup result", allow_dialog=True)
+            try:
+                await tab.click(point, count=2 if result.get("double") else 1)
+            except OperationError as error:
+                raise OperationError.from_details({**error.details, "outcome": "unknown"}) from error
             selector = tab.lookup["dialog"] if tab.lookup else None
             tab.lookup = None
             return await self.finish_edit(tab, base, before, field_ref, key, ignore_dialog=selector)
@@ -867,6 +950,7 @@ class Modern:
         self.require_write(tab_id)
         tab = self.tab(tab_id)
         async with tab.lock:
+            self.require_write(tab_id, tab)
             base = await self.current_base(tab)
             before = await self.snapshot(tab, base)
             self.require_ready(before)
@@ -880,6 +964,8 @@ class Modern:
                                      expectedKey=actual_key, requiresDraft=not actual_key,
                                      expectedContext={name: record_ref[name] for name in CONTEXT})
             point = self.require_point(target, "form Save")
+            action = target.get("action") or {"name": "Save", "scope": "form", "aliases": []}
+            self.check_command(tab_id, action["name"], action["scope"], tab=tab, aliases=action["aliases"])
 
             automatic_key = (record_ref.get("draft_id") or before.get("new_record")) and (
                 not actual_key or "<NEW>" in actual_key.values())
@@ -907,7 +993,7 @@ class Modern:
                                                     phase="save_completion_ms")
             except OperationError:
                 result, confirmed = None, False
-            if not confirmed:
+            if not confirmed and not (result and result["state"] in TERMINAL):
                 try:
                     result = await self.read(tab, base, "screen_state")
                     confirmed = observed(result)

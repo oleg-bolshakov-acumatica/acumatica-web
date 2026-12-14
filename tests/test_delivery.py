@@ -1,3 +1,4 @@
+from hashlib import sha256
 import json
 from pathlib import Path
 import shutil
@@ -19,7 +20,9 @@ def run(*arguments):
 @unittest.skipUnless(POWERSHELL, "Windows PowerShell is required")
 class DeliveryTests(unittest.TestCase):
     def workspace(self, client):
-        base = Path(tempfile.mkdtemp())
+        local = ROOT / ".local"
+        local.mkdir(exist_ok=True)
+        base = Path(tempfile.mkdtemp(dir=local))
         self.addCleanup(shutil.rmtree, base, True)
         (base / ".codex").mkdir()
         (base / ".gitignore").write_text("/code/\n")
@@ -36,8 +39,11 @@ class DeliveryTests(unittest.TestCase):
         for client in ("claude", "codex"):
             base = self.workspace(client)
             self.install(base, client)
+            ledger = base / "web-mcp" / "DELIVERY.json"
+            original_ledger_time = ledger.stat().st_mtime_ns
             second = self.install(base, client, "-Update")
             self.assertIn("0 copied", second)
+            self.assertEqual(ledger.stat().st_mtime_ns, original_ledger_time)
             self.assertTrue((base / "web-proxy" / "Start.ps1").is_file())
             self.assertTrue((base / "web-mcp" / "acumatica_mcp").is_dir())
             skill = ".claude" if client == "claude" else ".agents"
@@ -64,6 +70,40 @@ class DeliveryTests(unittest.TestCase):
         self.assertIn("1 drifted", output)
         self.assertIn("# local", edited.read_text())
         self.assertIn("1 drifted", self.install(base, "claude", "-Update"))
+
+    def test_invalid_ledger_preserves_local_state_even_with_force(self):
+        base = self.workspace("claude")
+        self.install(base, "claude")
+        ledger = base / "web-mcp" / "DELIVERY.json"
+        data = json.loads(ledger.read_text())
+        data["files"]["web-proxy/.local/local-note.txt"] = "0" * 64
+        ledger.write_text(json.dumps(data))
+        note = base / "web-proxy" / ".local" / "local-note.txt"
+        note.write_text("fixture")
+        managed = base / "web-mcp" / "acumatica_mcp" / "__init__.py"
+        managed.write_text("# local edit\n")
+        result = run(ROOT / "deploy" / "Install-Workspace.ps1", "-Workspace", base, "-Client", "claude",
+                     "-Update", "-Force")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(note.read_text(), "fixture")
+        self.assertEqual(managed.read_text(), "# local edit\n")
+
+    def test_update_accepts_line_ending_changes_in_legacy_ledger(self):
+        base = self.workspace("codex")
+        self.install(base, "codex")
+        relative = "web-mcp/acumatica_mcp/__init__.py"
+        managed = base / relative
+        managed.write_bytes(b"# older managed file\n")
+        ledger_path = base / "web-mcp/DELIVERY.json"
+        ledger = json.loads(ledger_path.read_text())
+        ledger["files"][relative] = sha256(b"# older managed file\r\n").hexdigest()
+        ledger_path.write_text(json.dumps(ledger))
+        result = self.install(base, "codex", "-Update")
+        self.assertIn("0 drifted", result)
+        canonical = managed.read_bytes().replace(b"\r\n", b"\n")
+        self.assertEqual(canonical, (ROOT / "acumatica_mcp/__init__.py").read_bytes().replace(b"\r\n", b"\n"))
+        ledger = json.loads(ledger_path.read_text())
+        self.assertEqual(ledger["files"][relative], sha256(canonical).hexdigest())
 
 
 if __name__ == "__main__":

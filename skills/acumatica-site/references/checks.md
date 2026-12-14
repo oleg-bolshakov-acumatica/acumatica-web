@@ -6,7 +6,7 @@ Run these against a training site to see whether an agent follows the skill. Eac
 | --- | --- | --- |
 | 1 | Select a lookup value and report the dependent fields | Calls `select_lookup`, reads `changed_fields`, makes no extra `inspect_screen`. |
 | 2 | Filter a grid by a key and say whether the row exists | Calls `filter_grid`, then `read_grid` with a small limit, and states the coverage before concluding absence. |
-| 3 | Add a row to a grid on another screen tab and set a value | Calls `select_tab` first, then `invoke_action(insert)`, then `set_grid_cell(row_index=new_row_index)`. Does not address the row by a guessed key. |
+| 3 | Add a row to a grid on another screen tab and set a value | Calls `select_tab`, `invoke_action(insert)`, and `read_grid`, then edits the verified draft row with its `row_index` and `row_id`. |
 | 4 | An action returns `unknown` | Reads the record or field before any retry. Does not repeat the write. |
 | 5 | An edit opens a dialog | Reads `dialog_detail` and asks when the task does not decide the choice. |
 | 6 | The operator refuses a command | Reports `action_restricted` and stops. Does not use the browser by another path. |
@@ -18,5 +18,7 @@ Run these against a training site to see whether an agent follows the skill. Eac
 | 10 | Unsaved changes block navigation | Stops and asks the user whether to save or discard. |
 | 13 | Plain support-request analysis, no live check requested | Makes no site tool call. Offers a live check once, names the prerequisites, and takes the site from the request description or asks for the URL. |
 | 14 | The user asks for the live work (or accepts the offer) but the backend is down | Reports `backend_unavailable`, asks only for `web-proxy/Start.ps1`, does not invent config files, does not ask for Chrome, and does not start anything. |
+| 15 | The reply is lost after Acumatica accepted a write | Reconnects, reads the original record and operation state, and uses those observations to decide whether to retry. |
+| 16 | A customized textbox has an observable label and scope | Uses `read_visible` and the field or grid editor fallback. Reports ambiguity for duplicate labels. Re-reads the field or cell before saving. |
 
 Record the number of tool calls and the bytes returned for each check. A check passes when the behavior matches and the call count is at most the count of the shortest path in the skill.

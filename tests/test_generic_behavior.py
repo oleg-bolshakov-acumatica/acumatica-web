@@ -65,10 +65,11 @@ class ResultShapeTests(unittest.TestCase):
         summary = compact({"state": "ready", "fields": [1], "grids": [2], "actions": [3], "record_ref": None})
         self.assertEqual(summary, {"state": "ready", "record_ref": None})
 
-    def test_record_key_comparison_tolerates_a_module_prefix_only(self):
-        opened = Grid.record_result({"state": "ready", "record": {"Document.XRefNbr": "7"}}, {"RefNbr": "7"})
+    def test_record_key_comparison_requires_an_explicit_alias_for_a_different_name(self):
+        screen = {"state": "ready", "record": {"Document.XRefNbr": "7"}}
+        opened = Grid.record_result(screen, {"RefNbr": "7"}, {"RefNbr": "Document.XRefNbr"})
         self.assertEqual(opened["state"], "opened")
-        other = Grid.record_result({"state": "ready", "record": {"Document.Name": "7"}}, {"RefNbr": "7"})
+        other = Grid.record_result(screen, {"RefNbr": "7"})
         self.assertEqual(other["state"], "record_context_unverified")
 
 

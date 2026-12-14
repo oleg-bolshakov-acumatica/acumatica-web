@@ -75,5 +75,5 @@ class StdioSession:
         data = result["structuredContent"]
         if result.get("isError"):
             error = data["error"]
-            raise OperationError(error["code"], error["message"], error["outcome"])
+            raise OperationError.from_details(error)
         return data

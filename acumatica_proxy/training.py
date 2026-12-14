@@ -93,11 +93,14 @@ class Training:
             raise OperationError("invalid_arguments", "The login and password must be single lines.")
         return True
 
-    async def sign_in_demo(self, tab_id, profile=None, tenant=None, username=None, password=None):
+    async def sign_in_demo(self, tab_id, profile=None, tenant=None, username=None, password=None, expected_base_url=None):
         inline = self.inline(profile, username, password)
         if inline:
-            # The site comes from the tab (its address is verified like any other), never from the call.
-            settings = {"base_url": None, "username": username, "tenant": None}
+            try:
+                base, = Sites._configured([expected_base_url])
+            except ValueError as error:
+                raise OperationError("invalid_arguments", "Supply the expected base URL for call-level credentials.") from error
+            settings = {"base_url": base, "username": username, "tenant": None}
         else:
             name = self.default if profile is None else profile
             settings = self.profiles.get(name)
@@ -116,7 +119,6 @@ class Training:
                 if not site:
                     raise OperationError("training_site_unknown",
                                          "The tab is not a recognized site yet. Right after open_site the page may still load: call list_sites until the tab shows base_url, then sign in.")
-                base = site["base_url"]
             if site and site["base_url"] != base:
                 raise OperationError("training_site_mismatch", "The tab is outside the configured training site.")
             if site and site["login_state"] == "signed_in":

@@ -31,8 +31,7 @@ class Evidence:
         if changed:
             target["changed"] = changed
         if outcome.get("validation") or outcome.get("errors"):
-            target["errors"] = [item.get("message", "")[:120] for item in
-                                (outcome.get("validation") or outcome.get("errors"))[:3]]
+            target["error_count"] = len(outcome.get("validation") or outcome["errors"])
         if target:
             entry["target"] = target
         self.entries.append({key: value for key, value in entry.items() if value is not None})

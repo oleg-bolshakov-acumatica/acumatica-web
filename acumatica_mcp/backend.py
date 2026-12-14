@@ -43,7 +43,7 @@ class BackendClient:
                                  "unknown" if method == "POST" else "not_applied")
         problem = data.get("error")
         if isinstance(problem, dict):
-            raise OperationError(problem["code"], problem["message"], problem.get("outcome", "unknown"))
+            raise OperationError.from_details(problem)
         if response.status != 200:
             raise OperationError("backend_http_error", f"Backend returned HTTP {response.status}.")
         return data
@@ -51,6 +51,11 @@ class BackendClient:
     def config(self):
         try:
             config = Config(self.path)
+            shared = config.data.get("backend_config")
+            if shared is not None:
+                if not isinstance(shared, str) or not shared:
+                    raise ValueError("backend_config must point to a local backend configuration file.")
+                config = Config(config.local_path(shared))
             config.token()
             return config
         except ValueError as error:

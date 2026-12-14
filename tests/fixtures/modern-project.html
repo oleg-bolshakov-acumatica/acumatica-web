@@ -216,6 +216,13 @@
                 opener.textContent = fieldset.querySelector("#billing-period").value = "On Demand";
                 options.hidden = true;
             };
+            app.insertAdjacentHTML("beforeend", '<section id="CustomArea" data-container="CustomArea">' +
+                '<div data-field="CombinedEditor"><input aria-label="Custom note"><input aria-label="Other input"></div>' +
+                '<div data-sensitive><input aria-label="Private value" value="sensitive-dom-fixture"></div>' +
+                '<p role="alert">Rejected value sensitive-dom-fixture</p><button>Show Details</button></section>');
+            app.querySelector("#CustomArea button").onclick = () => {
+                app.insertAdjacentHTML("beforeend", '<div role="dialog" aria-label="Details">Details loaded</div>');
+            };
             app.insertAdjacentHTML("beforeend", '<qp-grid id="BudgetGrid"><table><thead><tr>' +
                 '<th key="Task">Task</th><th key="Amount">Amount</th></tr></thead><tbody><tr>' +
                 '<td>REVENUE</td><td id="amount">0.00</td></tr></tbody></table></qp-grid>' +

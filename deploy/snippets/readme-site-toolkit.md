@@ -1,8 +1,8 @@
 ## Acumatica site toolkit (web-mcp, web-proxy)
 
-Optional live work in an Acumatica site. `web-mcp/` is the stdio facade and `web-proxy/` is the local backend. Both are delivered from the `codex-web` toolkit by `deploy/Install-Workspace.ps1`. Do not edit them here.
+The `acumatica-site-mcp` facade in `web-mcp/` connects to the Acumatica backend from `web-proxy/`. The base skill is `acumatica-site`. See `web-mcp/VERSION` for the installed version.
 
-- Start the backend only when you want live site work: run `web-proxy/Start.ps1` and approve the elevation prompt. Nothing else starts it.
-- Check the setup without Chrome: `web-mcp/scripts/Check-WebMcp.ps1`, and `web-proxy/scripts/Smoke-Test-WebProxy.ps1` once the backend runs.
-- Local settings, tokens, and training logins live in `web-proxy/.local/` (git-ignored). Restrict the agent with `action_policy` in `.local/config.json`.
-- Update from the toolkit: `deploy/Install-Workspace.ps1 -Workspace <path> -Client <claude|codex> -Update`, then commit the result here.
+- For a standalone workspace, run `web-proxy/Start.ps1` when you need live site work. When sharing a backend, run the launcher once from the owning installation.
+- Run `web-mcp/scripts/Check-WebMcp.ps1` to check tool discovery and add `-Invoke` to verify an authenticated call to the running backend.
+- Standalone settings and tokens live in ignored `web-proxy/.local/`. A shared installation uses the owning backend's configuration and stores its path in ignored `web-proxy/.local/facade.json`.
+- Update from the toolkit with `deploy/Install-Workspace.ps1 -Workspace <path> -Client {{CLIENT}} -Update -ApplyDocs`. To connect this workspace to an existing backend, also pass `-SharedBackendConfig <path-to-backend-config.json>`. After updating, start the matching backend version and reconnect the MCP server to load its tool catalog.

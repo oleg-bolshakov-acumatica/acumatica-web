@@ -4,6 +4,7 @@ import unittest
 
 from acumatica_contract import CATALOG, OperationError, validate_arguments
 from acumatica_mcp.backend import BackendClient
+from acumatica_proxy.browser import Browser
 from acumatica_proxy.budget import fit
 from acumatica_proxy.evidence import Evidence
 from acumatica_proxy.grid import Grid
@@ -60,20 +61,22 @@ class BudgetTests(unittest.TestCase):
 class ReadOnlyTests(unittest.TestCase):
     def test_tab_mode_blocks_edits_but_allows_navigation(self):
         ui = make_modern()
-        ui.tab = lambda tab_id: object()
+        browser = Browser(None, True)
+        ui.tab = browser.tab
         asyncio.run(ui.set_tab_mode("t1", "read_only"))
         with self.assertRaises(OperationError) as error:
             asyncio.run(ui.set_field("t1", {}, "x"))
         self.assertEqual(error.exception.details["code"], "read_only_tab")
         with self.assertRaises(OperationError):
-            ui.check_command("t1", "Recalculate")
-        ui.check_command("t1", "Next")
-        ui.check_command("t1", "Cancel", "dialog")
-        ui.check_command("t2", "Recalculate")
+            ui.check_command("t1", "Recalculate", tab=ui.tab("t1"))
+        ui.check_command("t1", "Next", tab=ui.tab("t1"))
+        ui.check_command("t1", "Cancel", "dialog", tab=ui.tab("t1"))
+        ui.check_command("t2", "Recalculate", tab=ui.tab("t2"))
 
     def test_read_only_profile_covers_every_tab(self):
         ui = make_modern(action_policy={"profile": "read_only"})
-        for call in (lambda: ui.require_write("any"), lambda: ui.check_command("any", "Save")):
+        tab = Browser(None, True).tab("any")
+        for call in (lambda: ui.require_write("any"), lambda: ui.check_command("any", "Save", tab=tab)):
             with self.assertRaises(OperationError):
                 call()
 
@@ -93,11 +96,13 @@ class EvidenceTests(unittest.TestCase):
         log = Evidence(limit=3)
         for index in range(4):
             log.record("set_field", {"tab_id": "t", "field_ref": {"name": "Qty"}, "value": "secret-value"},
-                       {"state": "updated", "changed_fields": [{"name": "Qty", "label": "Qty"}]})
+                       {"state": "updated", "changed_fields": [{"name": "Qty", "label": "Qty"}],
+                        "validation": [{"field": "Qty", "message": "Rejected value secret-value"}]})
         log.record("open_screen", {"tab_id": "u", "screen_id": "AB123456"}, {"state": "ready", "screen_id": "AB123456"})
         read = log.read("t")
         self.assertEqual(len(read["entries"]), 2)
         self.assertNotIn("secret-value", str(log.read()))
+        self.assertEqual(read["entries"][0]["target"]["error_count"], 1)
         self.assertEqual(log.read("u")["entries"][0]["target"], {"screen_id": "AB123456"})
 
 
@@ -105,9 +110,9 @@ class ContractTests(unittest.TestCase):
     def test_grid_cell_needs_exactly_one_row_address(self):
         base = {"tab_id": "t", "column": "Amount", "value": "1",
                 "grid_ref": {"tab_id": "t", "screen_id": "AB123456", "name": "G"}}
-        validate_arguments("set_grid_cell", {**base, "row_index": 2})
+        validate_arguments("set_grid_cell", {**base, "row_index": 2, "row_id": "observed"})
         validate_arguments("set_grid_cell", {**base, "key": {"Task": "A"}})
-        for extra in ({}, {"row_index": 1, "key": {"Task": "A"}}):
+        for extra in ({}, {"row_index": 1}, {"row_index": 1, "row_id": "observed", "key": {"Task": "A"}}):
             with self.assertRaises(OperationError):
                 validate_arguments("set_grid_cell", {**base, **extra})
 
@@ -273,12 +278,27 @@ class FallbackTests(unittest.TestCase):
 
         app = Application({"set_field": set_field}, lambda: {}, evidence=Evidence())
         reply = asyncio.run(app.invoke("b" * 32, "set_field", {"tab_id": "t"}, 5))
-        self.assertEqual(reply["error"]["fallback"], "read_visible, then press_control")
+        self.assertIn("set_field(visible_editor=true)", reply["error"]["fallback"])
 
     def test_read_only_tab_refuses_an_unsafe_press(self):
         ui = make_modern(action_policy={"profile": "read_only"})
+        ui.tab = Browser(None, True).tab
+        async def current_base(tab):
+            return "http://example.test/"
+
+        context = dict.fromkeys(("tenant", "company", "branch"))
+        reference = {"tab_id": ui.tab("t").id, "screen_id": "AB123456", "base_url": "http://example.test/", "context": context}
+
+        async def snapshot(tab, base):
+            return {"state": "ready", "screen_id": "AB123456", "record_ref": None, "context": context}
+
+        async def read(*args, **kwargs):
+            return {"state": "ready", "point": {"x": 1, "y": 2},
+                    "action": {"name": "Save", "scope": "form", "aliases": []}}
+
+        ui.current_base, ui.snapshot, ui.read = current_base, snapshot, read
         with self.assertRaises(OperationError) as error:
-            asyncio.run(ui.press_control("t", "AB123456", "Save"))
+            asyncio.run(ui.press_control("t", "AB123456", "Save", screen_ref=reference))
         self.assertEqual(error.exception.details["code"], "read_only_tab")
 
     def test_policy_denial_applies_to_a_pressed_caption(self):

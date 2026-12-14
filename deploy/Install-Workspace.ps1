@@ -2,16 +2,17 @@
 param(
     [Parameter(Mandatory)] [string] $Workspace,
     [Parameter(Mandatory)] [ValidateSet('claude', 'codex')] [string] $Client,
+    [string] $SharedBackendConfig,
     [switch] $Update,
     [switch] $ApplyDocs,
     [switch] $Force
 )
 
 # Delivers the Acumatica site toolkit into an engineering workspace as a vendored copy.
-# Idempotent: a second run changes nothing. Never touches web-proxy\.local, never starts
-# the backend or Chrome. Only relative paths are written to configuration files.
+# Vendored paths in tracked configuration are relative to the workspace.
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'Delivery-Hash.ps1')
 
 $source = Split-Path -Parent $PSScriptRoot
 $manifest = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'manifest.json') -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -19,15 +20,32 @@ $target = (Resolve-Path -LiteralPath $Workspace).Path
 $utf8 = New-Object System.Text.UTF8Encoding($false)
 $report = New-Object System.Collections.Generic.List[string]
 
-function Get-Hash([string] $Path) {
-    # .NET hashing keeps reads working in a -WhatIf run, where Get-FileHash returns nothing.
-    $sha = [System.Security.Cryptography.SHA256]::Create()
-    try {
-        $stream = [System.IO.File]::OpenRead($Path)
-        try { return ([BitConverter]::ToString($sha.ComputeHash($stream)) -replace '-', '').ToLowerInvariant() }
-        finally { $stream.Dispose() }
+function Get-WorkspacePath([string] $Relative) {
+    $parts = $Relative -split '[\\/]'
+    if ($parts | Where-Object { $_ -in '', '.', '..' -or $_ -match '[<>:"|?*\x00-\x1f]|[. ]$' }) {
+        throw 'Invalid workspace-relative delivery path.'
     }
-    finally { $sha.Dispose() }
+    $path = $target
+    foreach ($part in $parts) {
+        $path = Join-Path $path $part
+        $item = Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+        if ($null -ne $item -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw 'Delivery cannot write through a filesystem link.'
+        }
+    }
+    $full = [IO.Path]::GetFullPath($path)
+    if (-not $full.StartsWith($target.TrimEnd('\', '/') + '\', [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Delivery path is outside the workspace.'
+    }
+    return $full
+}
+
+function Get-ManagedPath([string] $Relative) {
+    if ($Relative -notmatch '^(web-mcp/|web-proxy/|\.(agents|claude)/skills/acumatica-site/|\.claude/agents/acumatica-site-operator\.md$)' -or
+        $Relative -match '\\|/\.') {
+        throw 'Invalid managed path in the delivery ledger or manifest.'
+    }
+    return Get-WorkspacePath $Relative
 }
 
 function Write-Text([string] $Path, [string] $Text) {
@@ -65,11 +83,29 @@ function Get-Plan {
 }
 
 $plan = Get-Plan
-$ledgerPath = Join-Path $target $manifest.ledger
+$ledgerPath = Get-ManagedPath $manifest.ledger
 $ledger = @{}
 if ([System.IO.File]::Exists($ledgerPath)) {
     $stored = Get-Content -LiteralPath $ledgerPath -Raw -Encoding UTF8 | ConvertFrom-Json
-    foreach ($property in $stored.files.PSObject.Properties) { $ledger[$property.Name] = $property.Value }
+    foreach ($property in $stored.files.PSObject.Properties) {
+        [void] (Get-ManagedPath $property.Name)
+        if ($property.Value -isnot [string] -or $property.Value -notmatch '^[a-f0-9]{64}$') {
+            throw 'Invalid file hash in the delivery ledger.'
+        }
+        $ledger[$property.Name] = $property.Value
+    }
+}
+foreach ($dest in $plan.Keys) { [void] (Get-ManagedPath $dest) }
+$localConfig = Get-WorkspacePath 'web-proxy/.local/config.json'
+$localFacade = Get-WorkspacePath 'web-proxy/.local/facade.json'
+$useShared = $PSBoundParameters.ContainsKey('SharedBackendConfig') -or [IO.File]::Exists($localFacade)
+$facadeConfig = 'web-proxy/.local/config.json'
+if ($useShared) { $facadeConfig = 'web-proxy/.local/facade.json' }
+if ($PSBoundParameters.ContainsKey('SharedBackendConfig')) {
+    $shared = (Get-Item -LiteralPath (Resolve-Path -LiteralPath $SharedBackendConfig).Path).FullName
+    if (-not [IO.File]::Exists($shared) -or $shared -ieq $localFacade) { throw 'Supply the shared backend JSON file.' }
+    $sharedSettings = Get-Content -LiteralPath $shared -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($null -eq $sharedSettings.PSObject.Properties['token_file']) { throw 'The shared backend JSON must define token_file.' }
 }
 elseif (-not $Update -and ([System.IO.Directory]::Exists((Join-Path $target 'web-mcp')) -or
         [System.IO.Directory]::Exists((Join-Path $target 'web-proxy')))) {
@@ -82,15 +118,15 @@ $unchanged = 0
 $hashes = [ordered]@{}
 foreach ($dest in $plan.Keys) {
     $from = $plan[$dest]
-    $to = Join-Path $target ($dest -replace '/', '\')
-    $new = Get-Hash $from
+    $to = Get-ManagedPath $dest
+    $new = Get-DeliveryHash $from
     $hashes[$dest] = $new
     if ([System.IO.File]::Exists($to)) {
-        $current = Get-Hash $to
+        $current = Get-DeliveryHash $to
         if ($current -eq $new) { $unchanged++; continue }
         $recorded = $null
         if ($ledger.ContainsKey($dest)) { $recorded = $ledger[$dest] }
-        if ($current -ne $recorded -and -not $Force) {
+        if (-not $Force -and -not (Test-DeliveryHash $to $recorded $current)) {
             $drift.Add($dest)
             # Keep the recorded hash so the edit stays visible as drift on the next run.
             if ($ledger.ContainsKey($dest)) { $hashes[$dest] = $ledger[$dest] }
@@ -108,8 +144,8 @@ foreach ($dest in $plan.Keys) {
 $removed = 0
 foreach ($dest in @($ledger.Keys)) {
     if ($plan.Contains($dest)) { continue }
-    $to = Join-Path $target ($dest -replace '/', '\')
-    if ([System.IO.File]::Exists($to) -and ((Get-Hash $to) -eq $ledger[$dest] -or $Force)) {
+    $to = Get-ManagedPath $dest
+    if ([System.IO.File]::Exists($to) -and ($Force -or (Test-DeliveryHash $to $ledger[$dest]))) {
         if ($PSCmdlet.ShouldProcess($dest, 'Remove')) { [System.IO.File]::Delete($to) }
         $removed++
     }
@@ -117,20 +153,25 @@ foreach ($dest in @($ledger.Keys)) {
 
 # Provision the local state the backend and the facade read: config and token. Nothing is started.
 # Existing files are never overwritten. Training logins and passwords are added by the operator.
-$localDir = Join-Path $target 'web-proxy\.local'
-$localConfig = Join-Path $localDir 'config.json'
-if (-not [System.IO.File]::Exists($localConfig)) {
+if ($PSBoundParameters.ContainsKey('SharedBackendConfig')) {
+    $pointer = (ConvertTo-Json -InputObject @{ backend_config = $shared }) + "`n"
+    if ((-not [IO.File]::Exists($localFacade) -or [IO.File]::ReadAllText($localFacade) -ne $pointer) -and
+        $PSCmdlet.ShouldProcess('web-proxy/.local/facade.json', 'Set shared backend connection')) {
+        Write-Text $localFacade $pointer
+    }
+    $report.Add('registered the local shared backend connection')
+}
+elseif (-not $useShared -and -not [System.IO.File]::Exists($localConfig)) {
     if ($PSCmdlet.ShouldProcess('web-proxy/.local', 'Create config.json and backend.token')) {
-        [void] [System.IO.Directory]::CreateDirectory($localDir)
         $example = [System.IO.File]::ReadAllText((Join-Path $source 'examples\backend.config.json'))
-        Write-Text $localConfig $example
-        $tokenPath = Join-Path $localDir 'backend.token'
+        $tokenPath = Get-WorkspacePath 'web-proxy/.local/backend.token'
         if (-not [System.IO.File]::Exists($tokenPath)) {
             $random = [byte[]]::new(32)
             $generator = [System.Security.Cryptography.RandomNumberGenerator]::Create()
             try { $generator.GetBytes($random) } finally { $generator.Dispose() }
             Write-Text $tokenPath ([Convert]::ToBase64String($random).TrimEnd('=').Replace('+', '-').Replace('/', '_'))
         }
+        Write-Text $localConfig $example
     }
     $report.Add('created web-proxy/.local/config.json and backend.token')
 }
@@ -163,7 +204,7 @@ function Format-Json($Value, [int] $Level = 0) {
 }
 
 function Register-Claude {
-    $path = Join-Path $target '.mcp.json'
+    $path = Get-WorkspacePath '.mcp.json'
     $root = [ordered]@{}
     if ([System.IO.File]::Exists($path)) {
         $json = ConvertFrom-Json -InputObject (Get-Content -LiteralPath $path -Raw -Encoding UTF8)
@@ -176,7 +217,7 @@ function Register-Claude {
     $servers['acumatica-site-mcp'] = [ordered]@{
         type = 'stdio'
         command = 'python'
-        args = @('-m', 'acumatica_mcp', '--config', 'web-proxy/.local/config.json')
+        args = @('-m', 'acumatica_mcp', '--config', $facadeConfig)
         env = [ordered]@{ PYTHONPATH = 'web-mcp' }
     }
     $root['mcpServers'] = $servers
@@ -184,7 +225,7 @@ function Register-Claude {
 }
 
 function Register-Codex {
-    $path = Join-Path $target '.codex\config.toml'
+    $path = Get-WorkspacePath '.codex/config.toml'
     $names = & python -c "import sys; sys.path.insert(0, sys.argv[1]); import acumatica_contract as c; print(','.join(c.TOOLS))" $source
     if ($LASTEXITCODE -ne 0) { throw 'Cannot read the tool catalog.' }
     $list = ($names.Trim().Split(',') | ForEach-Object { '"' + $_ + '"' }) -join ', '
@@ -193,7 +234,7 @@ function Register-Codex {
 [mcp_servers.acumatica-site-mcp]
 command = "python"
 # Paths resolve from the Codex session working directory.
-args = ["-m", "acumatica_mcp", "--config", "web-proxy/.local/config.json"]
+args = ["-m", "acumatica_mcp", "--config", "$facadeConfig"]
 env = { PYTHONPATH = "web-mcp" }
 startup_timeout_sec = 20
 tool_timeout_sec = 130
@@ -217,24 +258,24 @@ if ($existing.Replace("`r`n", "`n") -ne $text.Replace("`r`n", "`n")) {
 }
 
 # .gitignore lines
-$ignorePath = Join-Path $target '.gitignore'
+$ignorePath = Get-WorkspacePath '.gitignore'
 $ignore = ''
 if ([System.IO.File]::Exists($ignorePath)) { $ignore = [System.IO.File]::ReadAllText($ignorePath) }
-foreach ($line in $manifest.gitignore) {
-    if (($ignore -split "`r?`n") -notcontains $line) {
-        if ($PSCmdlet.ShouldProcess('.gitignore', "Add $line")) {
-            $ignore = $ignore.TrimEnd() + "`n`n# Acumatica site toolkit local state.`n$line`n"
-            Write-Text $ignorePath $ignore
-        }
-        $report.Add("added $line to .gitignore")
+$missingIgnore = @($manifest.gitignore | Where-Object { ($ignore -split "`r?`n") -notcontains $_ })
+if ($missingIgnore.Count -gt 0) {
+    if ($PSCmdlet.ShouldProcess('.gitignore', 'Add toolkit local state and cache exclusions')) {
+        $existing = $ignore.TrimEnd()
+        if ($existing) { $existing += "`n`n" }
+        Write-Text $ignorePath ($existing + "# Acumatica site toolkit local state.`n" + ($missingIgnore -join "`n") + "`n")
     }
+    foreach ($line in $missingIgnore) { $report.Add("added $line to .gitignore") }
 }
 
 # Router, README, and workflow-skill snippets. Applied only on request.
 $snippetDir = Join-Path $PSScriptRoot 'snippets'
 $router = if ($Client -eq 'claude') { 'CLAUDE.md' } else { 'AGENTS.md' }
 function Set-MarkedBlock([string] $File, [string] $Name, [string] $Body, [string] $After) {
-    $path = Join-Path $target $File
+    $path = Get-WorkspacePath $File
     if (-not [System.IO.File]::Exists($path)) { $report.Add("skipped $Name ($File is missing)"); return }
     $text = [System.IO.File]::ReadAllText($path).Replace("`r`n", "`n")
     $begin = "<!-- BEGIN site-toolkit:$Name -->"
@@ -277,9 +318,15 @@ if ($ApplyDocs) {
 $catalog = (& python -c "import sys; sys.path.insert(0, sys.argv[1]); import acumatica_contract as c; print(c.VERSION, c.CATALOG)" $source).Trim()
 $stamp = $catalog.Split(' ')
 $ledgerOut = [ordered]@{ version = $stamp[0]; catalog = $stamp[1]; client = $Client; files = $hashes }
-if ($PSCmdlet.ShouldProcess($manifest.ledger, 'Write ledger')) {
-    Write-Text $ledgerPath ((ConvertTo-Json -InputObject $ledgerOut -Depth 5) + "`n")
-    Write-Text (Join-Path $target 'web-mcp\VERSION') "$($stamp[0]) $($stamp[1])`n"
+$deliveryMetadata = [ordered]@{
+    $manifest.ledger = (ConvertTo-Json -InputObject $ledgerOut -Depth 5) + "`n"
+    'web-mcp/VERSION' = "$($stamp[0]) $($stamp[1])`n"
+}
+foreach ($dest in $deliveryMetadata.Keys) {
+    $path = Get-ManagedPath $dest
+    $contents = $deliveryMetadata[$dest].Replace("`r`n", "`n")
+    if ([IO.File]::Exists($path) -and [IO.File]::ReadAllText($path).Replace("`r`n", "`n") -ceq $contents) { continue }
+    if ($PSCmdlet.ShouldProcess($dest, 'Write delivery metadata')) { Write-Text $path $contents }
 }
 
 Write-Host "Toolkit $($stamp[0]) (catalog $($stamp[1])) -> $target [$Client]"

@@ -17,11 +17,22 @@ from .budget import fit
 from .evidence import Evidence
 
 
-# Failure codes of the specialized tools and the general fallback that can still act in the same scope.
-FALLBACKS = {code: "read_visible, then press_control" for code in (
-    "control_unavailable", "action_not_supported", "unsupported_editor", "field_option_unresolved",
-    "grid_cell_unresolved", "unsupported_grid_editor", "grid_cell_unavailable", "filter_control_unavailable",
-    "filter_operator_unavailable", "lookup_unavailable", "lookup_key_unconfirmed")}
+# Each failure points to a fallback that can verify the same target.
+CLICK_FALLBACK = "read_visible, then press_control"
+FALLBACKS = {
+    "invoke_action": {"control_unavailable": CLICK_FALLBACK, "action_not_supported": CLICK_FALLBACK},
+    "select_tab": {"control_unavailable": CLICK_FALLBACK},
+    "set_field": {
+        "control_unavailable": "read_visible, then set_field(visible_editor=true) for a unique textbox",
+        "unsupported_editor": "read_visible, then set_field(visible_editor=true) for a unique textbox",
+        "field_option_unresolved": "read_visible to inspect the available choices",
+    },
+    "set_grid_cell": {
+        "unsupported_grid_editor": "read_grid, then set_grid_cell(editor_role=textbox) for a visible textbox",
+        "grid_cell_unresolved": "read_grid or filter_grid to verify the exact row and column",
+    },
+    "select_lookup": {"lookup_key_unconfirmed": "open_lookup to read the rendered keys"},
+}
 REQUEST_ID = re.compile(r"[0-9a-f]{32}")
 STATUS_CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
 REQUESTS = logging.getLogger("acumatica_proxy.requests")
@@ -65,8 +76,6 @@ class Application:
         try:
             async with asyncio.timeout(timeout):
                 result = await self.operations[name](**args)
-            if budget:
-                result, _ = fit(result, budget)
             if name != "get_evidence":
                 self.evidence.record(name, call, result)
             if collect_metrics:
@@ -74,11 +83,20 @@ class Application:
                 sample["result_bytes"] = len(json_bytes(result))
             if self.include_metrics:
                 result = {**result, "metrics": {key: round(value, 3) for key, value in sample.items()}}
+                if budget:
+                    result["metrics"]["result_bytes"] = max(budget, sample["result_bytes"])
+            if budget:
+                result, _ = fit(result, budget)
+                if self.include_metrics:
+                    result["metrics"]["result_bytes"] = len(json_bytes({
+                        key: value for key, value in result.items() if key != "metrics"
+                    }))
             return envelope(request_id=request_id, result=result)
         except OperationError as error:
             details = error.details
-            if details["code"] in FALLBACKS and name not in ("press_control", "read_visible"):
-                details = {**details, "fallback": FALLBACKS[details["code"]]}
+            fallback = FALLBACKS.get(name, {}).get(details["code"])
+            if fallback and not args.get("visible_editor") and not args.get("editor_role"):
+                details = {**details, "fallback": fallback}
             self.evidence.record(name, call, details)
             return envelope(request_id=request_id, error=details)
         except (TimeoutError, asyncio.CancelledError) as error:

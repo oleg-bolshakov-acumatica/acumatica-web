@@ -286,7 +286,7 @@ class Sites:
 
     async def find_screen(self, tab_id, screen_id=None, query=None, open=False):
         """Search the shell by ScreenID or by caption. With open, click the one exact match and report its ScreenID."""
-        wanted = (screen_id or query).replace(".", "" if screen_id else ".").upper()
+        wanted = (screen_id.replace(".", "") if screen_id else query.strip()).upper()
         subject = {"screen_id": wanted} if screen_id else {"query": query}
         tab = self.browsers.get_tab(tab_id)
         async with tab.lock:
@@ -306,35 +306,40 @@ class Sites:
             await tab.enter_text(found["point"], wanted)
 
             async def read():
-                return await observe(tab, base, origin, "search_results", screen=wanted, want_point=open)
+                return await observe(tab, base, origin, "search_results", screen=wanted, want_point=open,
+                                     by_id=screen_id is not None)
 
             result = await wait_for(read, lambda item: item["state"] in {"observed", "not_found"}, 4)
             output = {"tab_id": tab_id, **subject, "state": "search_unconfirmed"}
             if not result:
                 await self.clear_search(tab, base, origin, wanted)
                 return output
-            if screen_id:
-                matches = [item for item in result["results"] if item.get("screen_id") and
-                           item["screen_id"].replace(".", "").upper() == wanted]
-                state = "found" if len(matches) == 1 else "ambiguous" if matches else result["state"]
-                if state == "observed":
-                    # The menu listed results but none exposes the requested ScreenID, so no candidate is verified.
-                    state = "unverified"
+            exact = result["exact_count"]
+            if result["state"] == "not_found":
+                state = "not_found"
+            elif exact is None:
+                state = "unverified"
+            elif exact:
+                state = "found" if exact == 1 else "ambiguous"
             else:
-                exact = [item for item in result["results"] if item["caption"].casefold() == query.strip().casefold()]
-                matches = exact or result["results"]
-                state = ("found" if len(exact) == 1 else "ambiguous" if len(matches) > 1 else
-                         "candidate" if matches else "not_found")
+                state = "unverified" if screen_id else "candidate"
+            matches = result["results"]
             reply = {**output, "state": state, "candidates": [{key: value for key, value in item.items()
                                                                 if key != "point"} for item in matches],
                      "coverage": "visible_menu_results", "truncated": result["truncated"]}
             target = matches[0] if len(matches) == 1 else None
-            if open and target and target.get("point") and state in {"found", "candidate"}:
+            if open and target and target.get("point") and state == "found":
                 before = site.get("screen_id")
+                expected = target.get("screen_id")
+                if expected and expected == before:
+                    await self.clear_search(tab, base, origin, wanted)
+                    return {**reply, "state": "opened", "opened_screen_id": before}
                 await tab.click(target["point"])
                 landed = await wait_for(lambda: self.probe(tab, "", current=True),
-                                        lambda item: bool(item) and item.get("screen_id") not in (None, before), 15)
-                return {**reply, "state": "opened" if landed else "open_unconfirmed",
+                                        lambda item: bool(item) and item["base_url"] == base and
+                                        item["login_state"] == "signed_in" and item.get("screen_id") not in (None, before), 15)
+                verified = landed and (not expected or landed["screen_id"] == expected)
+                return {**reply, "state": "opened" if verified else "open_unconfirmed",
                         "opened_screen_id": landed["screen_id"] if landed else None,
                         "hint": "Verify the screen with inspect_screen."}
             await self.clear_search(tab, base, origin, wanted)

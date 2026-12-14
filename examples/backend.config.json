@@ -12,6 +12,7 @@
   "inline_credentials": true,
   "training_profiles": {},
   "record_keys": {},
+  "grid_key_aliases": {},
   "action_policy": {"profile": "full", "allow": [], "deny": []},
   "site_base_urls": []
 }
