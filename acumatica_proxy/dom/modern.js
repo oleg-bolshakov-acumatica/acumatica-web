@@ -359,16 +359,26 @@
             caption, filtered: el.classList.contains("filtered") || el.hasAttribute("data-filter-value"),
             filterValue: el.getAttribute("data-filter-value")};
     });
-    const rowRenderId = row => {
-        const state = globalThis.acumaticaMcpRowIdentity ??= {rows: new WeakMap(), next: 0,
+    const renderId = el => {
+        const state = globalThis.acumaticaMcpRenderIdentity ??= {elements: new WeakMap(), next: 0,
             prefix: Date.now().toString(36) + Math.random().toString(36).slice(2)};
-        if (!state.rows.has(row)) state.rows.set(row, state.prefix + "-" + ++state.next);
-        return state.rows.get(row);
+        if (!state.elements.has(el)) state.elements.set(el, state.prefix + "-" + ++state.next);
+        return state.elements.get(el);
     };
     const rowRefId = item => {
         let hash = 0;
         for (const ch of JSON.stringify(item.values)) hash = (hash * 31 + ch.charCodeAt(0)) | 0;
-        return rowRenderId(item.row) + "-" + (hash >>> 0).toString(36);
+        return renderId(item.row) + "-" + (hash >>> 0).toString(36);
+    };
+    const gridCheckbox = cell => {
+        const icon = choose(all(cell, "i.control-GridCheck, i.control-GridUncheck"));
+        if (icon) return {control: cell, value: icon.classList.contains("control-GridCheck")};
+        const control = choose(all(cell, 'input[type="checkbox"], [role="checkbox"][aria-checked]'));
+        if (!control) return null;
+        const checked = control.getAttribute("aria-checked");
+        const value = control.matches('input[type="checkbox"]') ? (control.indeterminate ? null : control.checked) :
+            checked === "true" ? true : checked === "false" ? false : null;
+        return {control, value};
     };
     const gridData = (grid) => {
         const cols = header(grid);
@@ -378,15 +388,21 @@
         const rawRows = indexed.slice(0, 201);
         const rows = rawRows.map(row => {
             const cells = Array.from(row.querySelectorAll(':scope > td:not(.row-selector), :scope > [role="gridcell"]:not(.row-selector)'));
-            const values = {};
+            const values = {}, columns = options.want === "grid_cell" ? new Map() : null;
             cells.slice(0, 40).forEach((el, index) => {
                 const name = trim(el.getAttribute("data-column") || cols[index]?.name || "column_" + (index + 1));
                 if (name && (names.size === cols.length || el.hasAttribute("data-column"))) {
-                    if (!(name in values)) values[name] = trim(el.innerText, 384);
+                    if (Object.hasOwn(values, name)) {
+                        columns?.set(name, null);
+                        return;
+                    }
+                    const check = gridCheckbox(el);
+                    columns?.set(name, {el, check});
+                    values[name] = check ? check.value : trim(el.innerText, 384);
                 }
             });
             const ordinal = row.getAttribute("data-index") ?? row.getAttribute("aria-rowindex");
-            return {row, values, index: /^\d+$/.test(ordinal ?? "") ? Number(ordinal) : null,
+            return {row, values, columns, index: /^\d+$/.test(ordinal ?? "") ? Number(ordinal) : null,
                 rendered_key: trim(row.getAttribute("data-row-key"), 384) || null};
         });
         const total = grid.getAttribute("aria-rowcount") || grid.querySelector('[aria-rowcount]')?.getAttribute("aria-rowcount");
@@ -397,6 +413,7 @@
 
     const common = {state, screen_id: topScreen, context, record, busy, modern, dialog: dialogLabel || null,
         dialog_id: dialogID || null, dialog_detail: dialogDetail, key_fields: keyFields, new_record: Boolean(newRecord), errors,
+        dialog_ref: modal ? renderId(modal) : null,
         dirty: dirtyMarkers.length > 0 ? true : cleanMarkers.length > 0 ? false : null,
         save_status: saveStatus || null, save_enabled: saveButtons.some(item => item.enabled),
         grid_state: modal ? [] : gridState()};
@@ -613,6 +630,9 @@
         return {...common, ...locate(links.find(onScreen))};
     }
     if (options.want.startsWith("grid_")) {
+        if (options.expectedGridDialog !== common.dialog_ref) {
+            return {...common, state: modal ? "manual_dialog" : "record_context_changed"};
+        }
         const choices = findGrid();
         const grid = choose(choices);
         if (!grid) return {...common, candidates: choices.slice(0, 8).map(gridIdentity)};
@@ -649,22 +669,31 @@
         }
         const rowsWithKey = rows.filter((item, position) => options.rowIndex !== undefined && options.rowIndex !== null
             ? (item.index ?? position) === options.rowIndex && (options.rowRenderId ?
-                options.rowRenderId === rowRenderId(item.row) && options.rowRenderedKey === item.rendered_key :
+                options.rowRenderId === renderId(item.row) && options.rowRenderedKey === item.rendered_key :
                 options.rowId === rowRefId(item))
             : Object.entries(options.key).every(([name, value]) => item.values[name] === value));
         const row = choose(rowsWithKey)?.row;
         if (options.want === "grid_cell") {
             const technical = cols.filter(item => eq(item.name, options.column));
             const col = choose(technical.length ? technical : cols.filter(item => eq(item.caption, options.column)));
-            const cells = row?.querySelectorAll(':scope > td:not(.row-selector), :scope > [role=gridcell]:not(.row-selector)');
-            const cell = col && cells?.[cols.indexOf(col)];
+            const match = rowsWithKey.length === 1 ? rowsWithKey[0] : null;
+            const entry = col && match?.columns.get(col.name);
+            const cell = entry?.el;
             const answer = {...common, matches: rowsWithKey.length, column: col?.name,
-                value: rowsWithKey[0]?.values[col?.name] ?? null, row_values: rowsWithKey[0]?.values ?? null,
-                row_render_id: row ? rowRenderId(row) : null,
-                rendered_key: rowsWithKey[0]?.rendered_key ?? null,
-                row_index: rowsWithKey[0] ? (rowsWithKey[0].index ?? rows.indexOf(rowsWithKey[0])) : null};
-            if (!cell || disabled(cell) || cell.classList.contains("read-only") ||
-                cell.querySelector('a[href], [role="link"], [data-record-link]')) return answer;
+                value: entry ? match.values[col.name] : null, row_values: match?.values ?? null,
+                row_render_id: row ? renderId(row) : null,
+                rendered_key: match?.rendered_key ?? null,
+                row_index: match ? (match.index ?? rows.indexOf(match)) : null};
+            const readOnly = disabled(cell) || cell?.classList.contains("read-only");
+            const link = cell?.querySelector('a[href], [role="link"], [data-record-link]');
+            if (entry?.check) {
+                const {control, value} = entry.check;
+                const read_only = readOnly || disabled(control);
+                return {...answer, editor: "check-box", read_only,
+                    cell_point: !options.observe_only && !read_only && !link && typeof value === "boolean" && safe(control)
+                        ? point(control) : null};
+            }
+            if (!cell || readOnly || link) return answer;
             const editor = choose(all(cell, options.editor_role === "textbox" ? textboxSelector :
                 'qp-inline-field input:not([type=hidden]), input[data-grid-editor], textarea').filter(safe));
             if (editor && !disabled(editor)) {

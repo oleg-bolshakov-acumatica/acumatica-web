@@ -164,6 +164,8 @@ class Modern:
                 shared["record_key"] = key
             if draft:
                 shared["draft_id"] = draft["id"]
+            if data.get("dialog_ref"):
+                shared["dialog_ref"] = data["dialog_ref"]
         draft_key = {name: "<NEW>" for name in self.key_fields(data)} if draft else None
         key_for_save = key or draft_key
         if key_for_save and data.get("modern", data["state"] == "ready"):
@@ -264,6 +266,7 @@ class Modern:
         context = {name: before["context"].get(name) for name in CONTEXT}
         if (ref["tab_id"] != tab.id or ref.get("base_url") not in (None, base)
                 or ("context" in ref and ref["context"] != context)
+                or ("dialog_ref" in ref and ref["dialog_ref"] != before.get("dialog_ref"))
                 or (for_write and (ref.get("base_url") != base or ref.get("context") != context))
                 or ref["screen_id"] != before["screen_id"]
                 or (ref.get("record_key") != current_key and not blank_key)

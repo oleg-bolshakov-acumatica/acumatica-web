@@ -23,6 +23,8 @@ ROW_BYTES = 85000
 
 
 def matches_cell(observed, expected, editor):
+    if editor == "check-box":
+        return observed is expected
     if observed == expected:
         return True
     if editor not in {"number", "qp-number-editor"} or not observed or not expected:
@@ -49,21 +51,26 @@ class Grid:
                     raise ValueError("grid_key_aliases must map ScreenIDs to column-to-field mappings.")
                 self.key_aliases[screen_id(screen)] = mapping
 
-    async def observed(self, tab, ref, *, for_write=False):
+    async def observed(self, tab, ref, *, for_write=False, allow_dialog=False):
         base = await self.ui.current_base(tab)
         before = await self.ui.snapshot(tab, base)
-        self.ui.require_ready(before)
-        return base, before, self.ui.guard_reference(tab, base, before, ref, for_write=for_write)
+        self.ui.require_ready(before, allow_dialog=allow_dialog)
+        dialog_ref = before.get("dialog_ref")
+        if ref.get("dialog_ref") != dialog_ref or (before.get("dialog") and not dialog_ref):
+            raise OperationError("stale_reference", "Inspect the active scope again and use its current grid reference.")
+        guard = self.ui.guard_reference(tab, base, before, ref, for_write=for_write)
+        return base, before, {**guard, "expectedGridDialog": dialog_ref}
 
     async def set_grid_cell(self, tab_id, grid_ref, column, value, key=None, row_index=None, row_id=None, editor_role=None):
         self.ui.require_write(tab_id)
-        if type(value) is bool:
-            raise OperationError("unsupported_grid_editor", "Use a text, date, or numeric grid cell.")
-        expected = "" if value is None else str(value).strip()
+        boolean = type(value) is bool
+        expected = value
+        if not boolean:
+            expected = "" if value is None else str(value).strip()
         tab = self.ui.tab(tab_id)
         async with tab.lock:
             self.ui.require_write(tab_id, tab)
-            base, before, guard = await self.observed(tab, grid_ref, for_write=True)
+            base, before, guard = await self.observed(tab, grid_ref, for_write=True, allow_dialog=True)
             row = {"key": key or {}, "rowIndex": row_index}
             render_id = rendered_key = None
 
@@ -73,13 +80,21 @@ class Grid:
                                           rowRenderId=render_id, rowRenderedKey=rendered_key,
                                           **row, **guard)
 
-            target = await read()
-            self.ui.require_ready(target)
+            target = await read(boolean)
+            self.ui.require_ready(target, allow_dialog=True)
             if target.get("matches") != 1 or not target.get("column"):
                 raise OperationError("grid_cell_unresolved", "Locate the exact row and column using read_grid or filter_grid.",
                                      coverage="rendered_rows")
-            if target["column"] in (key or {}):
+            column = target["column"]
+            if column in (key or {}):
                 raise OperationError("grid_key_edit_unsupported", "Use a field outside the row key for this grid edit.")
+            checkbox = target.get("editor") == "check-box"
+            if checkbox and (not boolean or editor_role):
+                raise OperationError("invalid_grid_value", "Pass a boolean with no editor role for this checkbox.")
+            if boolean and not checkbox:
+                raise OperationError("grid_checkbox_unavailable", "This cell does not show a supported checkbox.",
+                                     fallback="Use read_visible, then press_control(role=checkbox) if a unique "
+                                              "visible label identifies the same cell.")
             if row_index is not None:
                 render_id, rendered_key = target.get("row_render_id"), target.get("rendered_key")
                 if not render_id:
@@ -87,40 +102,57 @@ class Grid:
             previous_row = target.get("row_values") or {}
             if target.get("value") == expected:
                 return {"tab_id": tab_id, "state": "unchanged", "value": expected}
-            if not target.get("edit_point") and not target.get("cell_point"):
+            if checkbox and target.get("read_only"):
+                raise OperationError("grid_cell_read_only", "This checkbox is read-only.")
+            if not checkbox and not target.get("edit_point") and not target.get("cell_point"):
                 raise OperationError("grid_cell_unavailable", "Inspect the visible cell and its edit permissions.")
-            if not target.get("edit_point"):
+            if not checkbox and not target.get("edit_point"):
                 await tab.click(target["cell_point"], count=2)
-                target, _ = await self.ui.wait(lambda: read(True), lambda data: data.get("edit_point") or data.get("dialog"),
-                                               seconds=2)
-                self.ui.require_ready(target or before)
+                target, _ = await self.ui.wait(
+                    lambda: read(True), lambda data: data.get("edit_point") or data["state"] != "ready", seconds=2)
+                self.ui.require_ready(target or before, allow_dialog=True)
             editor = (target or {}).get("editor")
-            if not target or not target.get("edit_point") or editor not in {
-                    "text", "number", "textarea", "qp-number-editor", "qp-mask-editor", "qp-datetime-edit"}:
+            if not checkbox and (not target or not target.get("edit_point") or editor not in {
+                    "text", "number", "textarea", "qp-number-editor", "qp-mask-editor", "qp-datetime-edit"}):
                 raise OperationError("unsupported_grid_editor", "Inspect this cell's active editor in Chrome.")
             await tab.observe_network()
-            target = await read(True)
-            self.ui.require_ready(target)
-            witness = {name: value for name, value in previous_row.items() if name != target.get("column")}
-            if (not target.get("edit_point") or target.get("editor") != editor or
+            target = await read(not checkbox)
+            self.ui.require_ready(target, allow_dialog=True)
+            witness = {name: value for name, value in previous_row.items() if name != column}
+            if (target.get("matches") != 1 or target.get("column") != column or target.get("editor") != editor or
                     any((target.get("row_values") or {}).get(name) != value for name, value in witness.items())):
                 raise OperationError("grid_cell_unresolved", "The row changed before editing. Read it again.")
+            if checkbox and target.get("value") == expected:
+                return {"tab_id": tab_id, "state": "unchanged", "value": expected}
+            if checkbox and target.get("read_only"):
+                raise OperationError("grid_cell_read_only", "This checkbox is read-only.")
+            point = target.get("cell_point" if checkbox else "edit_point")
+            if not point:
+                raise OperationError("grid_cell_unavailable", "The intended cell or editor is no longer available.")
+
+            def committed(item):
+                return (item["state"] == "ready" and item.get("matches") == 1 and item.get("column") == column
+                        and not item.get("edit_point")
+                        and matches_cell(item.get("value"), expected, editor))
+
             try:
-                await tab.enter_text(target["edit_point"], expected)
-                await tab.key("Tab")
+                if checkbox:
+                    await tab.click(point)
+                else:
+                    await tab.enter_text(point, expected)
+                    await tab.key("Tab")
                 result, settled = await self.ui.wait(
                     lambda: read(True),
-                    lambda item: (item.get("matches") == 1 and not item.get("edit_point") and not item["busy"] and not tab.network
-                                  and matches_cell(item.get("value"), expected, editor))
-                    or item.get("dialog") or item.get("errors") != before.get("errors"))
+                    lambda item: item["state"] != "ready" or item.get("errors") != before.get("errors")
+                    or (not item["busy"] and not tab.network and committed(item)))
             except OperationError:
                 result, settled = None, False
             output = {"tab_id": tab_id, "state": "grid_edit_unconfirmed", "outcome": "unknown"}
             if result and result.get("errors") and result["errors"] != before["errors"]:
                 return {"tab_id": tab_id, "state": "validation_failed", "errors": result["errors"]}
-            if settled and result and result.get("matches") == 1 and result.get("state") == "ready" and not result.get("dialog") and matches_cell(
-                    result.get("value"), expected, editor):
-                tab.observed_dirty = before.get("record_ref")
+            if settled and result and committed(result):
+                if not before.get("dialog"):
+                    tab.observed_dirty = before.get("record_ref")
                 changed = {name: {"previous": previous_row.get(name), "value": value}
                            for name, value in (result.get("row_values") or {}).items()
                            if previous_row.get(name) != value}
@@ -133,7 +165,7 @@ class Grid:
 
     async def read_once(self, tab, base, ref, guard, limit=200):
         result = await self.ui.read(tab, base, "grid_read", ref=ref, limit=limit, **guard)
-        self.ui.require_ready(result)
+        self.ui.require_ready(result, allow_dialog=True)
         if "rows" not in result:
             candidates = result.get("candidates", [])
             raise OperationError("ambiguous_grid" if len(candidates) > 1 else "grid_unavailable",
@@ -163,7 +195,7 @@ class Grid:
 
     @staticmethod
     def filter_key(ref):
-        return ref["screen_id"], identity(ref), tuple(sorted(ref.get("record_key", {}).items()))
+        return ref["screen_id"], identity(ref), tuple(sorted(ref.get("record_key", {}).items())), ref.get("dialog_ref")
 
     def observed_filters(self, tab, ref, data):
         settings = []
@@ -197,7 +229,7 @@ class Grid:
     async def read_grid(self, tab_id, grid_ref, limit, columns=None, details=False, *, locked=False):
         tab = self.ui.tab(tab_id)
         async with nullcontext() if locked else tab.lock:
-            base, _, guard = await self.observed(tab, grid_ref)
+            base, _, guard = await self.observed(tab, grid_ref, allow_dialog=True)
             data = await self.read_ready(tab, base, grid_ref, guard, limit)
             known = {column["name"] for column in data["columns"]}
             if columns and not set(columns) <= known:
@@ -343,16 +375,16 @@ class Grid:
     async def filter_grid(self, tab_id, grid_ref, filter):
         tab = self.ui.tab(tab_id)
         async with tab.lock:
-            base, _, guard = await self.observed(tab, grid_ref)
+            column = filter.get("column")
+            base, _, guard = await self.observed(tab, grid_ref, allow_dialog=column is None)
             await tab.observe_network()
             operator, value = filter["operator"], filter["value"]
-            column = filter.get("column")
             value = "" if value is None else str(value)
             if column is None:
                 if operator != "contains":
                     raise OperationError("filter_column_required", "Use a column for conditions other than quick search.")
                 target = await self.ui.read(tab, base, "grid_quick", ref=grid_ref, **guard)
-                await tab.enter_text(self.ui.require_point(target, "grid quick search"), value)
+                await tab.enter_text(self.ui.require_point(target, "grid quick search", allow_dialog=True), value)
                 await tab.key("Enter")
             else:
                 async def header():
@@ -375,7 +407,7 @@ class Grid:
 
             def applied(data):
                 nonlocal stable
-                if data.get("dialog") or data.get("busy") or tab.network or "rows" not in data:
+                if data["state"] != "ready" or data.get("busy") or tab.network or "rows" not in data:
                     return False
                 if column is None:
                     observed = data["quick_filter"] == value

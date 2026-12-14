@@ -5,7 +5,7 @@ import re
 
 
 SERVICE = "acumatica-site-mcp"
-VERSION = "0.6.0"
+VERSION = "0.6.1"
 CONTRACT_VERSION = 1
 MAX_MESSAGE = 1024 * 1024
 MAX_CALL_SECONDS = 120
@@ -71,7 +71,8 @@ BUSINESS_CONTEXT = {key: {"anyOf": [string(256), {"type": "null"}]} for key in (
 CONTROL = object_schema({
     "tab_id": TAB_ID, "base_url": BASE_URL, "screen_id": SCREEN_ID,
     "name": LABEL, "view": LABEL, "container": LABEL, "label": LABEL, "role": LABEL,
-    "record_key": KEY, "draft_id": TAB_ID, "context": object_schema(BUSINESS_CONTEXT, BUSINESS_CONTEXT),
+    "record_key": KEY, "draft_id": TAB_ID, "dialog_ref": TAB_ID,
+    "context": object_schema(BUSINESS_CONTEXT, BUSINESS_CONTEXT),
 }, ("tab_id", "screen_id"))
 REFERENCE_DEFAULTS = {"name": "", "view": "", "container": "", "label": "", "role": ""}
 RECORD = object_schema({
@@ -143,15 +144,15 @@ TOOLS = {
               "severity": {**string(8), "enum": ["problems", "error", "warning", "all"]},
               "include_stack": {"type": "boolean"},
               "request_index": {"type": "integer", "minimum": 0, "maximum": 9}, **BUDGET}, ("tab_id",), read_only=False),
-        tool("read_grid", "Read bounded grid rows and report actual coverage. Rows carry their index. Column names are listed once; set details for full column metadata and columns to return selected columns only.",
+        tool("read_grid", "Read bounded rows from a screen grid or from a grid in the active dialog. Use the shared ref from inspect_screen, including dialog_ref when present. Row checkboxes return boolean values. Set details for column metadata and columns to return selected columns only.",
              {"tab_id": TAB_ID, "grid_ref": CONTROL, "limit": {"type": "integer", "minimum": 1, "maximum": 200},
               "columns": array(string(256), 40), "details": {"type": "boolean", "default": False}, **BUDGET},
              ("tab_id", "grid_ref", "limit")),
-        tool("set_grid_cell", "Edit a visible text, numeric, or date grid cell. Address the row by its exact business key or use both row_index and row_id from read_grid. Set editor_role=textbox for the scoped text fallback. Saving remains a separate operation.",
+        tool("set_grid_cell", "Edit a visible text, numeric, date, or checkbox grid cell. Pass true or false for a checkbox. Address the row by its exact business key or use row_index and row_id from read_grid. Use the current shared ref, including dialog_ref for a dialog grid. Set editor_role=textbox for the scoped text fallback. Saving remains separate.",
              {"tab_id": TAB_ID, "grid_ref": CONTROL, "key": KEY, "row_index": integer(0, 100000), "row_id": TAB_ID,
               "column": string(256), "value": VALUE, "editor_role": {**string(7), "enum": ["textbox"]}},
              ("tab_id", "grid_ref", "column", "value"), read_only=False),
-        tool("filter_grid", "Apply an Acumatica grid filter using its visible UI.",
+        tool("filter_grid", "Apply a grid filter using its visible UI. For a grid in the active dialog, use quick search (contains without a column) with the current dialog_ref.",
              {"tab_id": TAB_ID, "grid_ref": CONTROL, "filter": GRID_FILTER},
              ("tab_id", "grid_ref", "filter"), read_only=False),
         tool("open_record", "Open the row matching an exact business key through its visible link.",

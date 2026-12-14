@@ -119,6 +119,11 @@ Add a finding with an ID, the level, and a status. Move an item to done only aft
 | --- | --- | --- | --- |
 | D18 | MCP | A support request supplies a login for a test stand, but `sign_in_demo` accepted only a configured profile. `sign_in_demo` now takes `username` and `password` in the call, for the site open in the tab, with `inline_credentials` as the operator switch. | done in 0.5.1 |
 
+## Workspace feedback on 2026-12-14
+
+- The Change Order acceptance scenario exposed checkbox cells rendered as icons. `read_grid` now reads their boolean value and `set_grid_cell` sets the requested state with one verified click. A repeated request for the same state returns `unchanged`.
+- Reading, editing, and quick search now support a grid in the active dialog. The shared reference binds those operations to the observed dialog and the underlying screen context. The regression fixture covers the same grid name in the form and dialog, and a stale reference after reopening the dialog. Live acceptance on the demo build remains open.
+
 ## Technical review of 0.5.1
 
 Reviewed `5fbe7c9..b58aac8` against the [concept](concept.md) and [project contract](../../AGENTS.md). Both clients use the same Python facade and tool catalog. Chrome and DOM interaction stay in the backend. The old per-screen action table, project key defaults and template-specific dialog reply have been removed. Keep that separation when addressing the findings below.

@@ -507,6 +507,8 @@ class ProcessTests(unittest.TestCase):
             updated = facade.tool("set_grid_cell", tab_id=tab_id, grid_ref=control(info, info["grids"][0]),
                                   key={"Task": "REVENUE"}, column="Amount", value="100.00")
             self.assertEqual(updated["value"], "100.00")
+            form_grid = control(info, info["grids"][0])
+            self.check_dialog_grid_checkboxes(facade, tab_args, info["record_ref"], form_grid, control)
             action = facade.tool("invoke_action", tab_id=tab_id, screen_id="PM301000", command="Activate",
                                  record_ref=info["record_ref"])
             self.assertEqual(action["state"], "observed_transition")
@@ -536,6 +538,48 @@ class ProcessTests(unittest.TestCase):
             pressed = facade.tool("press_control", **tab_args, label="Show Details", role="button",
                                   container="CustomArea", record_ref=visible["record_ref"])
             self.assertEqual((pressed["state"], pressed["dialog"]), ("observed_transition", "Details"))
+
+    def check_dialog_grid_checkboxes(self, facade, args, record_ref, form_grid, control):
+        tab_id = args["tab_id"]
+        facade.tool("invoke_action", **args, command="ShowLines", record_ref=record_ref)
+        snapshot = facade.tool("inspect_screen", tab_id=tab_id, target={"kind": "grids"})
+        self.assertIn("dialog_ref", snapshot["ref"])
+        ref = control(snapshot, snapshot["grids"][0])
+        with self.assertRaises(OperationError) as background:
+            facade.tool("read_grid", tab_id=tab_id, grid_ref=form_grid, limit=2)
+        self.assertEqual(background.exception.details["code"], "stale_reference")
+        rows = facade.tool("read_grid", tab_id=tab_id, grid_ref=ref, limit=2)["rows"]
+        self.assertEqual([row["values"]["Selected"] for row in rows], [False, True])
+        edit = {"tab_id": tab_id, "grid_ref": ref, "column": "Selected"}
+        with self.assertRaises(OperationError) as read_only:
+            facade.tool("set_grid_cell", **edit, key={"Task": "COST"}, value=False)
+        self.assertEqual(read_only.exception.details["code"], "grid_cell_read_only")
+        with self.assertRaises(OperationError) as invalid:
+            facade.tool("set_grid_cell", **edit, key={"Task": "REVENUE"}, value="true")
+        self.assertEqual(invalid.exception.details["code"], "invalid_grid_value")
+        filtered = facade.tool("filter_grid", tab_id=tab_id, grid_ref=ref,
+                               filter={"operator": "contains", "value": "REVENUE"})
+        self.assertEqual((filtered["state"], filtered["rows_visible"]), ("filtered", 1))
+        checked = facade.tool("set_grid_cell", **edit, key={"Task": "REVENUE"}, value=True)
+        self.assertEqual(checked["changed_cells"]["Selected"], {"previous": False, "value": True})
+        unchanged = facade.tool("set_grid_cell", **edit, key={"Task": "REVENUE"}, value=True)
+        self.assertEqual(unchanged["state"], "unchanged")
+        row = facade.tool("read_grid", tab_id=tab_id, grid_ref=ref, limit=1)["rows"][0]
+        self.assertIs(row["values"]["Selected"], True)
+        unchecked = facade.tool("set_grid_cell", **{**edit, "column": "Selection"},
+                                row_index=row["index"], row_id=row["row_id"], value=False)
+        self.assertEqual((unchecked["state"], unchecked["value"]), ("updated", False))
+        notified = facade.tool("set_grid_cell", **{**edit, "column": "Notify"}, key={"Task": "REVENUE"}, value=True)
+        self.assertEqual(notified["changed_cells"]["Notify"], {"previous": False, "value": True})
+        facade.tool("invoke_action", **args, command="Close", scope="dialog", record_ref=snapshot["record_ref"],
+                    screen_ref=snapshot["ref"])
+        facade.tool("invoke_action", **args, command="ShowLines", record_ref=record_ref)
+        with self.assertRaises(OperationError) as reopened:
+            facade.tool("set_grid_cell", **edit, key={"Task": "REVENUE"}, value=True)
+        self.assertEqual(reopened.exception.details["code"], "stale_reference")
+        fresh = facade.tool("inspect_screen", tab_id=tab_id, target={"kind": "grids"})
+        facade.tool("invoke_action", **args, command="Close", scope="dialog", record_ref=fresh["record_ref"],
+                    screen_ref=fresh["ref"])
 
     def start_chrome(self, profile, url):
         chrome = subprocess.Popen(

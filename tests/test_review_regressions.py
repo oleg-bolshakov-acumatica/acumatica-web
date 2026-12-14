@@ -78,6 +78,56 @@ class ActionTests(unittest.IsolatedAsyncioTestCase):
 
 
 class GridTests(unittest.IsolatedAsyncioTestCase):
+    async def test_checkbox_updates_once_and_reuses_same_dialog_reference(self):
+        tab = SimpleNamespace(id="t", lock=asyncio.Lock(), draft=None, network=set(),
+                              observe_network=AsyncMock(), click=AsyncMock(), observed_dirty=None)
+        before = {"state": "ready", "errors": [], "dialog": "Select Lines", "dialog_ref": "dialog-1",
+                  "screen_id": "AA100000", "context": CONTEXT}
+        target = {**before, "busy": False, "matches": 1, "column": "Selected", "row_index": 1,
+                  "value": False, "row_values": {"ID": "A", "Selected": False}, "editor": "check-box",
+                  "cell_point": {"x": 1, "y": 2}, "read_only": False}
+        after = {**target, "value": True, "row_values": {"ID": "A", "Selected": True}, "cell_point": None}
+        ui = Modern(None, SimpleNamespace(data={}))
+        ui.tab = lambda _: tab
+        ui.require_write = lambda *args: None
+        ui.current_base = AsyncMock(return_value=BASE)
+        ui.snapshot = AsyncMock(return_value=before)
+        ui.read = AsyncMock(side_effect=[target, target, after, after])
+        grid = Grid(ui)
+        ref = {"tab_id": tab.id, "base_url": BASE, "screen_id": "AA100000", "context": CONTEXT,
+               "name": "Lines", "dialog_ref": "dialog-1"}
+        edit = {"tab_id": tab.id, "grid_ref": ref, "column": "Selected", "value": True, "key": {"ID": "A"}}
+        result = await grid.set_grid_cell(**edit)
+        self.assertEqual((result["state"], result["value"]), ("updated", True))
+        self.assertEqual(result["changed_cells"], {"Selected": {"previous": False, "value": True}})
+        self.assertEqual((await grid.set_grid_cell(**edit))["state"], "unchanged")
+        tab.click.assert_awaited_once_with(target["cell_point"])
+        self.assertIsNone(tab.observed_dirty)
+        self.assertTrue(all(call.kwargs["expectedGridDialog"] == "dialog-1" for call in ui.read.await_args_list))
+
+        ui.snapshot.return_value = {**before, "dialog_ref": "dialog-2"}
+        with self.assertRaises(OperationError) as reopened:
+            await grid.set_grid_cell(**edit)
+        self.assertEqual(reopened.exception.details["code"], "stale_reference")
+        tab.click.assert_awaited_once()
+
+    async def test_checkbox_click_with_unobserved_result_is_not_retried(self):
+        tab = SimpleNamespace(lock=asyncio.Lock(), observe_network=AsyncMock(), click=AsyncMock(), network=set())
+        before = {"state": "ready", "errors": []}
+        target = {**before, "busy": False, "matches": 1, "column": "Selected", "value": True,
+                  "row_values": {"ID": "A", "Selected": True}, "editor": "check-box",
+                  "cell_point": {"x": 1, "y": 2}}
+        ui = Modern(None, SimpleNamespace(data={}))
+        ui.tab = lambda _: tab
+        ui.require_write = lambda *args: None
+        ui.read = AsyncMock(return_value=target)
+        ui.wait = AsyncMock(return_value=(target, False))
+        grid = Grid(ui)
+        grid.observed = AsyncMock(return_value=(BASE, before, {}))
+        result = await grid.set_grid_cell("t", {}, "Selected", False, key={"ID": "A"})
+        self.assertEqual((result["state"], result["outcome"]), ("grid_edit_unconfirmed", "unknown"))
+        tab.click.assert_awaited_once_with(target["cell_point"])
+
     async def test_unsettled_grid_retains_coverage_when_aggregated(self):
         grid = Grid(None)
         grid.read_grid = AsyncMock(return_value={"columns": [], "rows": [], "coverage": "rendered_rows",

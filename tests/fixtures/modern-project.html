@@ -9,6 +9,7 @@
         button, input { margin: 4px; padding: 5px; }
         td, th { text-align: left; padding: 8px; }
         [role=dialog] { border: 1px solid; padding: 16px; }
+        .control-GridCheck, .control-GridUncheck { display: inline-block; width: 14px; height: 14px; }
     </style>
 </head>
 <body data-screen-id="PM301000" data-tenant="Demo" data-company="Sandbox" data-branch="HQ">
@@ -223,7 +224,8 @@
             app.querySelector("#CustomArea button").onclick = () => {
                 app.insertAdjacentHTML("beforeend", '<div role="dialog" aria-label="Details">Details loaded</div>');
             };
-            app.insertAdjacentHTML("beforeend", '<qp-grid id="BudgetGrid"><table><thead><tr>' +
+            app.insertAdjacentHTML("beforeend", '<button data-cmd="ShowLines">Show Lines</button>' +
+                '<qp-grid id="BudgetGrid"><table><thead><tr>' +
                 '<th key="Task">Task</th><th key="Amount">Amount</th></tr></thead><tbody><tr>' +
                 '<td>REVENUE</td><td id="amount">0.00</td></tr></tbody></table></qp-grid>' +
                 '<qp-long-run><div class="qp-lr qp-status-completedwithwarning">' +
@@ -247,6 +249,37 @@
                 cell.replaceChildren(editor);
                 editor.focus();
                 editor.addEventListener("blur", () => { cell.textContent = editor.value; }, {once: true});
+            };
+            const showLines = app.querySelector('[data-cmd="ShowLines"]');
+            toolbar.appendChild(showLines);
+            showLines.onclick = () => {
+                const panel = document.createElement("ux-dialog");
+                panel.id = "AvailableLines";
+                panel.setAttribute("role", "dialog");
+                panel.setAttribute("aria-label", "Available Lines");
+                panel.innerHTML = '<qp-grid id="AvailableGrid" data-grid-name="BudgetGrid">' +
+                    '<qp-filter-box><input aria-label="Search"></qp-filter-box>' +
+                    '<table><thead><tr><th key="Task">Task</th><th key="Selected">Selection</th>' +
+                    '<th key="Notify">Notify</th></tr></thead><tbody>' +
+                    '<tr data-index="0"><td>REVENUE</td><td><i class="ac control-GridUncheck"></i></td>' +
+                    '<td><input type="checkbox" aria-label="Notify"></td></tr>' +
+                    '<tr data-index="1"><td>COST</td><td class="read-only"><i class="ac control-GridCheck"></i></td>' +
+                    '<td><input type="checkbox" disabled aria-label="Notify"></td></tr>' +
+                    '</tbody></table></qp-grid><button>Close</button>';
+                app.appendChild(panel);
+                const checkbox = panel.querySelector(".control-GridUncheck");
+                checkbox.parentElement.onclick = () => {
+                    checkbox.classList.toggle("control-GridCheck");
+                    checkbox.classList.toggle("control-GridUncheck");
+                };
+                const searchLines = panel.querySelector("qp-filter-box input");
+                searchLines.onkeydown = event => {
+                    if (event.key !== "Enter") return;
+                    for (const row of panel.querySelectorAll("tbody tr")) {
+                        row.hidden = !row.cells[0].textContent.includes(searchLines.value);
+                    }
+                };
+                panel.querySelector("button").onclick = () => panel.remove();
             };
             const search = app.querySelector("#searchInput");
             search.oninput = () => {
