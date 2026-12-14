@@ -151,7 +151,12 @@ class Diagnostics:
         screen = await self.ui.inspect_screen(tab_id, {"kind": "actions", "limit": 1})
         output = {"tab_id": tab_id, "state": "diagnosed", "screen": compact(screen),
                   "errors": screen.get("errors", []), "dialog_detail": screen.get("dialog_detail")}
-        work = self.ui.pending_client_work(self.ui.tab(tab_id), screen)
+        if screen.get("warnings"):
+            output["warnings"] = screen["warnings"]
+        tab = self.ui.tab(tab_id)
+        read_only = self.ui.profile == "read_only" or tab.target_id in tab.browser.read_only_targets
+        output.update(action_policy_profile=self.ui.profile, tab_mode="read_only" if read_only else "write_enabled")
+        work = self.ui.pending_client_work(tab, screen)
         if work:
             output["pending_client_work"] = work
         sections = {"operation": lambda: self.get_operation_status(tab_id),

@@ -5,7 +5,7 @@ import re
 
 
 SERVICE = "acumatica-site-mcp"
-VERSION = "0.6.2"
+VERSION = "0.6.3"
 CONTRACT_VERSION = 1
 MAX_MESSAGE = 1024 * 1024
 MAX_CALL_SECONDS = 120
@@ -18,7 +18,8 @@ class OperationError(Exception):
 
     @classmethod
     def from_details(cls, problem):
-        context = {key: problem[key] for key in ("fallback", "candidates", "dialog", "dialog_detail", "coverage")
+        context = {key: problem[key] for key in ("fallback", "candidates", "dialog", "dialog_detail", "coverage",
+                    "popup_closed", "capability", "editor", "application_build")
                    if key in problem and len(json_bytes(problem[key])) <= 16000}
         return cls(problem["code"], problem["message"], problem.get("outcome", "unknown"), **context)
 

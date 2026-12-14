@@ -2,6 +2,7 @@ import asyncio
 from contextlib import nullcontext
 from decimal import Decimal, InvalidOperation
 import re
+from time import perf_counter
 
 from acumatica_contract import FILTER_OPERATORS, REFERENCE_DEFAULTS, OperationError, json_bytes
 from .modern import compact, identity
@@ -14,12 +15,13 @@ FILTER_LABELS = {
     "contains": ("Contains",),
     "starts_with": ("Starts With",),
     "ends_with": ("Ends With",),
-    "greater_than": ("Greater Than",),
-    "greater_or_equal": ("Greater Than or Equal To", "Greater Than or Equal"),
-    "less_than": ("Less Than",),
-    "less_or_equal": ("Less Than or Equal To", "Less Than or Equal"),
+    "greater_than": ("Is Greater Than", "Greater Than"),
+    "greater_or_equal": ("Is Greater Than or Equal To", "Greater Than or Equal To", "Greater Than or Equal"),
+    "less_than": ("Is Less Than", "Less Than"),
+    "less_or_equal": ("Is Less Than or Equal To", "Less Than or Equal To", "Less Than or Equal"),
 }
 ROW_BYTES = 85000
+GRID_READ_SECONDS = 12
 
 
 def matches_cell(observed, expected, editor):
@@ -38,8 +40,14 @@ def matches_cell(observed, expected, editor):
 
 
 class Grid:
-    def __init__(self, modern, key_aliases=None):
+    def __init__(self, modern, key_aliases=None, filter_labels=None):
         self.ui = modern
+        aliases = filter_labels if filter_labels is not None else {}
+        if not isinstance(aliases, dict) or not aliases.keys() <= FILTER_LABELS.keys() or not all(
+                isinstance(labels, list) and all(isinstance(label, str) and label.strip() and len(label) <= 256
+                                                 for label in labels) for labels in aliases.values()):
+            raise ValueError("filter_operator_labels must map supported operators to visible captions.")
+        self.filter_labels = {name: (*aliases.get(name, ()), *labels) for name, labels in FILTER_LABELS.items()}
         self.key_aliases = {}
         if key_aliases is not None:
             if not isinstance(key_aliases, dict):
@@ -85,9 +93,11 @@ class Grid:
 
             target = await read(boolean)
             self.ui.require_ready(target, allow_dialog=True)
+            if key and target.get("matches") == 0 and target.get("column") and not before.get("grid_editors"):
+                target = await self.find_row(tab, base, grid_ref, guard, key, read, initial=target)
             if target.get("matches") != 1 or not target.get("column"):
                 raise OperationError("grid_cell_unresolved", "Locate the exact row and column using read_grid or filter_grid.",
-                                     coverage="rendered_rows")
+                                     coverage=target.get("coverage", "rendered_rows"))
             column = target["column"]
             if column in (key or {}):
                 raise OperationError("grid_key_edit_unsupported", "Use a field outside the row key for this grid edit.")
@@ -119,8 +129,10 @@ class Grid:
             if not checkbox and (not target or not target.get("edit_point") or editor not in {
                     "text", "number", "textarea", "qp-number-editor", "qp-mask-editor", "qp-datetime-edit"}):
                 if target and target.get("grid_editor_open"):
-                    raise OperationError("grid_editor_left_open", "Inspect the open grid editor before running another command.")
-                raise OperationError("unsupported_grid_editor", "Inspect this cell's active editor in Chrome.")
+                    raise OperationError("grid_editor_left_open", "Inspect the open grid editor before running another command.",
+                                         **self.ui.control_evidence(base, "grid_cell_edit", editor))
+                raise OperationError("unsupported_grid_editor", "Inspect this cell's active editor in Chrome.",
+                                     **self.ui.control_evidence(base, "grid_cell_edit", editor))
             await tab.observe_network()
             target = await read(not checkbox)
             self.ui.require_ready(target, allow_dialog=True)
@@ -175,8 +187,8 @@ class Grid:
                 output["dialog"] = result["dialog"]
             return output
 
-    async def read_once(self, tab, base, ref, guard, limit=200):
-        result = await self.ui.read(tab, base, "grid_read", ref=ref, limit=limit, **guard)
+    async def read_once(self, tab, base, ref, guard, limit=200, *, columns=None):
+        result = await self.ui.read(tab, base, "grid_read", ref=ref, limit=limit, columns=columns, **guard)
         self.ui.require_ready(result, allow_dialog=True)
         if "rows" not in result:
             candidates = result.get("candidates", [])
@@ -184,9 +196,10 @@ class Grid:
                                  "Inspect the active section and select the intended grid.", candidates=candidates)
         return result
 
-    async def read_ready(self, tab, base, ref, guard, limit=200):
+    async def read_ready(self, tab, base, ref, guard, limit=200, *, columns=None, settle=False):
+        selection = {"columns": columns} if columns else {}
         async def sample():
-            return await self.read_once(tab, base, ref, guard, limit)
+            return await self.read_once(tab, base, ref, guard, limit, **selection)
 
         def loaded(data):
             return not data["busy"] and not tab.network
@@ -196,11 +209,28 @@ class Grid:
             return loaded(data) and bool(data["rows"] or data["empty"])
 
         result = await sample()
-        if confirmed(result):
+        if confirmed(result) and not settle:
             return result
-        result, settled = await self.ui.wait(sample, confirmed, seconds=2, phase="grid_ready_ms")
+        previous = None
+        since = perf_counter()
+
+        def stable(data):
+            nonlocal previous, since
+            if not confirmed(data):
+                previous = None
+                return False
+            if not settle:
+                return True
+            signature = (data.get("window_signature", data["rows"]), data["empty"], data.get("page"))
+            if signature != previous:
+                previous, since = signature, perf_counter()
+            return perf_counter() - since >= 0.15
+
+        result, settled = await self.ui.wait(sample, stable, seconds=2, phase="grid_ready_ms")
         if settled:
             return result
+        if result and result["rows"]:
+            return {**result, "settling": True}
         if result and loaded(result):
             return {**result, "unconfirmed_empty": True}
         raise OperationError("grid_loading", "The grid is still loading. Check the same grid again.")
@@ -224,61 +254,128 @@ class Grid:
                     settings.append({"column": column["name"], "value": column["filter_value"], "operator": None})
         return settings
 
-    async def advance(self, tab, base, ref, guard, data, limit):
+    async def advance(self, tab, base, ref, guard, data, limit, *, columns=None):
         scroll = data["scroll"]
-        if not data["virtual"] or not scroll or not scroll["point"] or scroll["end"] or data["remaining_rendered"]:
+        if data["remaining_rendered"] or data.get("settling"):
             return None
-        indices = [row["index"] for row in data["rows"]]
-        await tab.scroll(scroll["point"], max(30, round(scroll["height"] * 0.6)))
+        can_scroll = data["virtual"] and scroll and scroll["point"]
+        pageable = data.get("next_page") is True
+        page = pageable and (not can_scroll or scroll["end"])
+        if page:
+            target = await self.ui.read(tab, base, "grid_next_page", ref=ref, **guard)
+            await tab.click(self.ui.require_point(target, "grid next page", allow_dialog=True))
+        elif can_scroll and (not scroll["end"] or data.get("next_page") is None):
+            await tab.scroll(scroll["point"], max(30, round(scroll["height"] * 0.6)))
+        else:
+            return None
+
+        def marker(item):
+            return item.get("page"), item.get("window_signature", item["rows"])
+
+        previous = marker(data)
         result, settled = await self.ui.wait(
-            lambda: self.read_once(tab, base, ref, guard, limit),
-            lambda item: not item["busy"] and not tab.network and
-            (indices != [row["index"] for row in item["rows"]] or (item.get("scroll") or {}).get("end")),
+            lambda: self.read_once(tab, base, ref, guard, limit, **({"columns": columns} if columns else {})),
+            lambda item: not item["busy"] and not tab.network and marker(item) != previous,
             seconds=1.6,
         )
-        return result if settled else None
+        return {**result, "advanced_page": page} if result and settled else None
 
-    async def read_grid(self, tab_id, grid_ref, limit, columns=None, details=False, *, locked=False):
+    async def find_row(self, tab, base, ref, guard, key, observe, *, initial=None):
+        target = initial if initial is not None else await observe()
+        self.ui.require_ready(target, allow_dialog=True)
+        if target.get("matches"):
+            return target
+        coverage = "rendered_rows"
+        try:
+            async with asyncio.timeout(GRID_READ_SECONDS):
+                data = await self.read_ready(tab, base, ref, guard)
+                names = {column["name"] for column in data["columns"]}
+                if not key.keys() <= names:
+                    raise OperationError("unknown_grid_key", "Use the grid's technical column names in the business key.")
+                target = await observe()
+                self.ui.require_ready(target, allow_dialog=True)
+                if target.get("matches"):
+                    return target
+                await tab.observe_network()
+                for _ in range(12):
+                    data = await self.advance(tab, base, ref, guard, data, 200)
+                    if data is None:
+                        break
+                    if data.get("advanced_page"):
+                        coverage = "paged_rows"
+                    elif coverage == "rendered_rows":
+                        coverage = "virtual_rows"
+                    target = await observe()
+                    self.ui.require_ready(target, allow_dialog=True)
+                    if target.get("matches"):
+                        return target
+        except TimeoutError:
+            raise OperationError("grid_key_not_found", "The search reached its time limit.", coverage=coverage) from None
+        return {**target, "coverage": coverage}
+
+    async def read_grid(self, tab_id, grid_ref, limit, columns=None, details=False, *, locked=False, settle=False):
         tab = self.ui.tab(tab_id)
         async with nullcontext() if locked else tab.lock:
             base, _, guard = await self.observed(tab, grid_ref, allow_dialog=True)
-            data = await self.read_ready(tab, base, grid_ref, guard, limit)
+            deadline = asyncio.get_running_loop().time() + GRID_READ_SECONDS
+            data = await self.read_ready(tab, base, grid_ref, guard, limit, columns=columns, settle=settle)
             known = {column["name"] for column in data["columns"]}
             if columns and not set(columns) <= known:
                 raise OperationError("unknown_grid_column", "Use the grid's technical column names.",
                                      candidates=sorted(known)[:40])
             first = data
             rows, seen, size = [], set(), 0
-            reason = None
+            reason = "grid_settling" if data.get("settling") else None
+            page_number = 0
             for _ in range(12):
                 if (data["columns"] != first["columns"] or data["quick_filter"] != first["quick_filter"]
-                        or data["total"] != first["total"]):
+                        or (first["total"] is not None and data["total"] != first["total"])):
                     reason = "grid_changed"
                     break
                 for row in data["rows"]:
                     index = row["index"]
-                    if index is not None and index in seen:
+                    identity = (page_number, index) if index is not None else row.get("row_id")
+                    if identity is not None and identity in seen:
                         continue
                     size += len(json_bytes(row))
                     if size > ROW_BYTES:
                         reason = "response_size_limit"
                         break
                     rows.append(row)
-                    seen.add(index)
+                    seen.add(identity)
                     if len(rows) == limit:
                         break
                 if reason or len(rows) == limit:
                     break
-                if not data["virtual"] or any(row["index"] is None for row in data["rows"]):
+                if data.get("response_limited"):
+                    reason = "response_size_limit"
                     break
-                next_data = await self.advance(tab, base, grid_ref, guard, data, limit)
-                if next_data is None or next_data["scroll"] == data["scroll"]:
+                remaining = deadline - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    reason = "time_limit"
                     break
+                try:
+                    async with asyncio.timeout(remaining):
+                        next_data = await self.advance(tab, base, grid_ref, guard, data, limit, columns=columns)
+                except TimeoutError:
+                    reason = "time_limit"
+                    break
+                except OperationError as error:
+                    if error.details["code"] not in {"chrome_timeout", "record_context_changed", "manual_dialog"}:
+                        raise
+                    reason = "time_limit" if error.details["code"] == "chrome_timeout" else "grid_changed"
+                    break
+                if next_data is None:
+                    break
+                if next_data.get("advanced_page"):
+                    page_number += 1
                 data = next_data
-            contiguous = len(seen - {None}) == len(rows) and all(
-                b == a + 1 for a, b in zip(sorted(seen - {None}), sorted(seen - {None})[1:]))
-            if len(rows) == limit and (data is first or contiguous):
+            indices = [row["index"] for row in rows]
+            contiguous = all(a is not None and b is not None and b == a + 1 for a, b in zip(indices, indices[1:]))
+            if not reason and len(rows) == limit and (data is first or contiguous):
                 coverage = "requested_range"
+            elif page_number and not reason:
+                coverage = "paged_rows"
             elif first["paged"] and not first["virtual"] and not first["remaining_rendered"] and reason is None:
                 coverage = "page"
             else:
@@ -294,6 +391,14 @@ class Grid:
                 output.update(empty_confirmed=False, coverage_reason="not_confirmed_empty",
                               hint="No rows and no empty marker. The grid may not have rendered. Use "
                                    "wait_for(grid_rows) or read again before concluding it is empty.")
+            if reason == "grid_settling":
+                output["settling"] = True
+            more = data.get("next_page")
+            if data.get("remaining_rendered") or (data.get("scroll") or {}).get("end") is False:
+                more = True
+            elif more is None and first["total"] is not None and len(rows) == first["total"]:
+                more = False
+            output["more_rows"] = more
             return output
 
     @staticmethod
@@ -313,7 +418,7 @@ class Grid:
         return {(field["view"] + "." if counts[field["name"]] > 1 and field["view"] else "") + (
             field["name"] or field["label"]): field["value"] for field in fields if field["value"] not in ("", None)}
 
-    async def section(self, tab_id, snapshot, grid_limit, *, header):
+    async def section(self, tab_id, snapshot, grid_limit, *, header, settle=False):
         """Read fields and grids owned by the header or by the active screen tab."""
         fields = [field for field in snapshot["fields"] if (field.get("section_owner") is None) == header]
         grids = [grid for grid in snapshot["grids"] if (grid.get("section_owner") is None) == header]
@@ -321,13 +426,13 @@ class Grid:
         for grid in grids[:6]:
             reference = {**snapshot["ref"], "name": grid["name"], "view": grid["view"], "container": grid["container"]}
             try:
-                data = await self.read_grid(tab_id, {**REFERENCE_DEFAULTS, **reference}, grid_limit, locked=True)
+                data = await self.read_grid(tab_id, {**REFERENCE_DEFAULTS, **reference}, grid_limit, locked=True, settle=settle)
             except OperationError as error:
                 output["grids"].append({"name": grid["name"], "state": error.details["code"]})
                 continue
             output["grids"].append({"name": grid["name"], "label": grid["label"], **{
                 key: data[key] for key in ("columns", "rows", "total_rows", "coverage", "coverage_reason",
-                                          "empty_confirmed", "hint") if key in data}})
+                                          "empty_confirmed", "settling", "more_rows", "hint") if key in data}})
         return output
 
     async def read_record(self, tab_id, tabs=(), grid_limit=10):
@@ -339,10 +444,15 @@ class Grid:
     async def read_record_locked(self, tab_id, tabs, grid_limit):
         first = await self.ui.inspect_screen(tab_id, locked=True)
         self.ui.require_ready(first)
+        if first.get("record_settling"):
+            return {"tab_id": tab_id, "state": "record_settling", "screen": compact(first)}
         if not first.get("ref"):
             raise OperationError("screen_unavailable", "Open a screen with fields before reading a record.")
         output = {"tab_id": tab_id, "state": "read", "screen": compact(first),
                   "header": await self.section(tab_id, first, grid_limit, header=True), "tabs": {}}
+        tab = self.ui.tab(tab_id)
+        if self.ui.recent_action(tab, first):
+            output["header"]["settling"] = True
         if not tabs and any(item.get("section_owner") is not None for item in first["fields"] + first["grids"]):
             output["active_section"] = await self.section(tab_id, first, grid_limit, header=False)
         for name in tabs:
@@ -355,7 +465,7 @@ class Grid:
                 if snapshot.get("ref") != first["ref"]:
                     output.update(state="record_context_changed", incomplete=True)
                     break
-                result = await self.section(tab_id, snapshot, grid_limit, header=False)
+                result = await self.section(tab_id, snapshot, grid_limit, header=False, settle=selected["state"] == "selected")
                 output["tabs"][name] = result
             except OperationError as error:
                 output["tabs"][name] = {"state": error.details["code"]}
@@ -364,75 +474,121 @@ class Grid:
             output.update(state="record_context_changed", incomplete=True)
         return output
 
-    async def set_condition(self, tab, base, token, labels):
-        target = await self.ui.read(tab, base, "filter_condition", token=token)
-        point = self.ui.require_point(target, "column filter condition", allow_dialog=True)
-        if target.get("native") is not None:
-            entries = target["native"]
-            if token not in entries:
-                raise OperationError("filter_operator_unavailable", "This column does not accept that condition.")
-            if target.get("selected") != token:
-                await tab.choose_native(point, entries.index(token))
-        else:
-            await tab.click(point)
-            if not target.get("direct"):
-                choice, _ = await self.ui.wait(
-                    lambda: self.ui.read(tab, base, "filter_choice", token=token, labels=labels),
-                    lambda data: bool(data.get("point")), seconds=2.2,
-                )
-                if not choice or not choice.get("point"):
-                    raise OperationError("filter_operator_unavailable", "Choose a supported condition in the filter dialog.")
-                await tab.click(choice["point"])
+    async def apply_column_filter(self, tab, base, grid_ref, guard, column, operator, value):
+        async def header():
+            return await self.ui.read(tab, base, "grid_header", column=column, ref=grid_ref, **guard)
+
+        target = await header()
+        if not target.get("trigger"):
+            await tab.hover(self.ui.require_point(target, "grid column header", allow_dialog=True))
+            target = await header()
+        if not target.get("trigger"):
+            raise OperationError("filter_control_unavailable", "The column's filter command is unavailable.",
+                                 **self.ui.control_evidence(base, "grid_column_filter"))
+        filters = {"filterParent": guard.get("expectedGridDialog"), "filterID": target.get("filter_dialog_id"),
+                   "filterDialog": None, "token": FILTER_OPERATORS[operator], "labels": self.filter_labels[operator],
+                   "filterValue": value}
+
+        async def in_popup(want, text_check=None):
+            return await self.ui.read(tab, base, want, text_check=text_check, **filters, **guard)
+
+        await tab.click(self.ui.require_point(target, "column filter command", allow_dialog=True))
+        popup, opened = await self.ui.wait(lambda: in_popup("filter_condition"), lambda data: data.get("filter_scope"),
+                                           seconds=2.5)
+        if not opened:
+            raise OperationError("filter_control_unavailable", "The grid's filter popup could not be verified.", "unknown",
+                                 **self.ui.control_evidence(base, "grid_column_filter"))
+        filters["filterDialog"] = popup["filter_scope"]
+        try:
+            await self.ui.choose_option(tab, lambda: in_popup("filter_condition"), "filter_operator_unavailable",
+                                        allow_dialog=True)
+
+            async def editor(check=None):
+                return await in_popup("filter_value", check)
+
+            field = await editor()
+            if field.get("reveal"):
+                await tab.click(field["reveal"])
+                field, _ = await self.ui.wait(editor, lambda data: data.get("point") or data.get("choice"), seconds=1)
+            if field and field.get("choice"):
+                await self.ui.choose_option(tab, editor, "filter_value_unavailable", allow_dialog=True, commit=True)
+            else:
+                self.ui.require_point(field or popup, "filter value", allow_dialog=True)
+                if field.get("value") != value and not await self.ui.guarded_text(
+                        tab, base, field, value, editor, allow_dialog=True):
+                    raise OperationError("filter_input_unconfirmed", "Verify the value in the filter popup.", "unknown")
+            apply = await in_popup("filter_apply")
+            point = self.ui.require_point(apply, "apply filter", allow_dialog=True)
+        except OperationError as error:
+            closed = False
+            try:
+                cancel = await in_popup("filter_cancel")
+                if cancel.get("filter_scope") == filters["filterDialog"] and cancel.get("point"):
+                    await tab.click(cancel["point"])
+                    _, closed = await self.ui.wait(lambda: header(), lambda data: "column_name" in data, seconds=2)
+            except OperationError:
+                pass
+            raise OperationError(error.details["code"], error.details["message"], error.details["outcome"],
+                                 candidates=error.details.get("candidates", []), popup_closed=closed) from error
+        await tab.click(point)
+        return target["column_name"]
 
     async def filter_grid(self, tab_id, grid_ref, filter):
         tab = self.ui.tab(tab_id)
         async with tab.lock:
             column = filter.get("column")
-            base, _, guard = await self.observed(tab, grid_ref, allow_dialog=column is None)
+            base, _, guard = await self.observed(tab, grid_ref, allow_dialog=True)
             await tab.observe_network()
             operator, value = filter["operator"], filter["value"]
             value = "" if value is None else str(value)
+            before_rows = None
+            previous_column = None
+            epoch = getattr(tab, "network_epoch", None)
+
+            def rows_signature(data):
+                return data.get("window_signature", data["rows"]), data["empty"], data["total"]
+
             if column is None:
                 if operator != "contains":
                     raise OperationError("filter_column_required", "Use a column for conditions other than quick search.")
-                target = await self.ui.read(tab, base, "grid_quick", ref=grid_ref, **guard)
-                await tab.enter_text(self.ui.require_point(target, "grid quick search", allow_dialog=True), value)
-                await tab.key("Enter")
-            else:
-                async def header():
-                    return await self.ui.read(tab, base, "grid_header", column=column, ref=grid_ref, **guard)
+                async def quick(check=None):
+                    return await self.ui.read(tab, base, "grid_quick", ref=grid_ref, text_check=check, **guard)
 
-                target = await header()
-                if not target.get("trigger"):
-                    await tab.hover(self.ui.require_point(target, "grid column header"))
-                    target = await header()
-                if not target.get("trigger"):
-                    raise OperationError("filter_control_unavailable", "The column's filter command is unavailable.")
-                column = target["column_name"]
-                await tab.click(self.ui.require_point(target, "column filter command"))
-                await self.set_condition(tab, base, FILTER_OPERATORS[operator], FILTER_LABELS[operator])
-                editor = await self.ui.read(tab, base, "filter_value")
-                await tab.enter_text(self.ui.require_point(editor, "filter value", allow_dialog=True), value)
-                apply = await self.ui.read(tab, base, "filter_apply")
-                await tab.click(self.ui.require_point(apply, "apply filter", allow_dialog=True))
+                target = await quick()
+                self.ui.require_point(target, "grid quick search", allow_dialog=True)
+                if target.get("quick_filter") != value:
+                    prior = await self.read_once(tab, base, grid_ref, guard, 15)
+                    before_rows = rows_signature(prior)
+                    if not await self.ui.guarded_text(tab, base, target, value, quick, allow_dialog=True):
+                        raise OperationError("filter_input_unconfirmed", "Verify the current grid search text.", "unknown")
+                    await tab.key("Enter")
+            else:
+                prior = await self.read_once(tab, base, grid_ref, guard, 15)
+                column = await self.apply_column_filter(tab, base, grid_ref, guard, column, operator, value)
+                previous_column = next((item for item in prior["columns"] if item["name"] == column), None)
+                before_rows = rows_signature(prior)
             stable = None
 
             def applied(data):
                 nonlocal stable
                 if data["state"] != "ready" or data.get("busy") or tab.network or "rows" not in data:
                     return False
+                signature = rows_signature(data)
                 if column is None:
                     observed = data["quick_filter"] == value
+                    unchanged = before_rows == signature
                 else:
-                    observed = any(item["name"] == column and item["filtered"] and
-                                   item["filter_value"] in (None, value) for item in data["columns"])
-                signature = (data["rows"], data["empty"], data["total"])
+                    current = next((item for item in data["columns"] if item["name"] == column), None)
+                    observed = bool(current and current["filtered"] and current["filter_value"] in (None, value))
+                    unchanged = current == previous_column and before_rows == signature
+                if unchanged and getattr(tab, "network_epoch", None) == epoch:
+                    return False
                 done = observed and signature == stable
                 stable = signature if observed else None
                 return done
 
             result, done = await self.ui.wait(
-                lambda: self.ui.read(tab, base, "grid_read", ref=grid_ref, limit=15, **guard), applied)
+                lambda: self.ui.read(tab, base, "grid_read", ref=grid_ref, limit=15, **guard), applied, seconds=3)
             if result and result["state"] in ("login_required", "unsaved_changes", "manual_dialog"):
                 return result
             if done and column is not None:
@@ -440,7 +596,9 @@ class Grid:
             actual = self.observed_filters(tab, grid_ref, result) if result and "columns" in result else []
             return {"tab_id": tab.id, "state": "filtered" if done else "filter_unconfirmed",
                     "grid_ref": grid_ref, "current_filter": actual,
-                    "rows_visible": len(result.get("rows", [])) if result else None,
+                    "rows_visible": result.get("rendered_count", len(result["rows"])) if done else None,
+                    **({"rows_coverage": "rendered_rows"} if done else {}),
+                    **({"settling": True} if not done else {}),
                     "empty": result.get("empty") if result else None,
                     **({"empty_confirmed": False} if result and not (result.get("rows") or result.get("empty")) else {})}
 
@@ -450,25 +608,19 @@ class Grid:
             base, before, guard = await self.observed(tab, grid_ref)
             if self.ui.dirty(tab, before):
                 return {**before, "state": "unsaved_changes"}
-            data = await self.read_ready(tab, base, grid_ref, guard)
-            names = {col["name"] for col in data["columns"]}
-            if not key.keys() <= names:
-                raise OperationError("unknown_grid_key", "Use the grid's technical column names in the business key.")
-            known_tabs = {candidate.target_id for candidate, _ in await tab.browser.targets()}
-            for _ in range(12):
-                target = await self.ui.read(tab, base, "grid_record", ref=grid_ref, key=key, **guard)
-                self.ui.require_ready(target)
-                if target.get("matches", 0) > 1:
-                    raise OperationError("ambiguous_grid_key", "More than one rendered row matches the business key.")
-                if target.get("matches") == 1:
-                    await tab.click(self.ui.require_point(target, "record link"))
-                    return await self.wait_for_record(tab, base, before, known_tabs, key)
-                next_data = await self.advance(tab, base, grid_ref, guard, data, 200)
-                if next_data is None or next_data["scroll"] == data["scroll"]:
-                    break
-                data = next_data
+            async def row():
+                return await self.ui.read(tab, base, "grid_record", ref=grid_ref, key=key, **guard)
+
+            target = await self.find_row(tab, base, grid_ref, guard, key, row)
+            self.ui.require_ready(target)
+            if target.get("matches", 0) > 1:
+                raise OperationError("ambiguous_grid_key", "More than one rendered row matches the business key.")
+            if target.get("matches") == 1:
+                known_tabs = {candidate.target_id for candidate, _ in await tab.browser.targets()}
+                await tab.click(self.ui.require_point(target, "record link"))
+                return await self.wait_for_record(tab, base, before, known_tabs, key)
             raise OperationError("grid_key_not_found", "The business key did not match the observed rows.",
-                                 coverage="rendered_rows")
+                                 coverage=target.get("coverage", "rendered_rows"))
 
     async def wait_for_record(self, tab, base, before, known_tabs, key):
         deadline = asyncio.get_running_loop().time() + 8

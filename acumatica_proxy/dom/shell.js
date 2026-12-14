@@ -130,6 +130,11 @@
             }
         };
         const headings = all(article, "h1,h2,h3,h4");
+        const pageAddress = new URL(article.ownerDocument.URL);
+        const excerpt = article.innerText.trim().slice(0, 1200);
+        let contentHash = 0;
+        for (const char of pageAddress.href + "\n" + excerpt) contentHash = (contentHash * 31 + char.charCodeAt(0)) | 0;
+        const article_revision = (contentHash >>> 0).toString(36);
         const match = (el) => options.topic && caption(el) === options.topic.trim().toLowerCase();
         const heading = one(headings.filter(match));
         if (heading) {
@@ -138,14 +143,14 @@
             for (let item = heading.nextElementSibling; item && !/^H[1-4]$/.test(item.tagName); item = item.nextElementSibling) {
                 if (visible(item)) parts.push(item.innerText || "");
             }
-            return {state: "section_observed", title: text(heading).slice(0, 256),
+            return {state: "section_observed", title: text(heading).slice(0, 256), article_revision,
                 excerpt: parts.join("\n").trim().slice(0, 1600), close};
         }
         const choices = links.filter(match).filter(el => safeUrl(el));
         const link = one(choices);
         return {state: options.topic ? choices.length > 1 ? "help_topic_ambiguous" :
             link ? "help_topic_found" : "help_topic_unavailable" : "help_observed",
-            title: text(headings[0]).slice(0, 256), excerpt: article.innerText.trim().slice(0, 1200),
+            title: text(headings[0]).slice(0, 256), excerpt, article_revision,
             sections: [...links.map(el => ({title: text(el).slice(0, 256), url: safeUrl(el)})),
                 ...headings.slice(1).map(el => ({title: text(el).slice(0, 256), url: null}))].slice(0, 20),
             topic_point: point(link), topic_url: link ? safeUrl(link) : null, close};

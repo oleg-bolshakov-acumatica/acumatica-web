@@ -101,6 +101,8 @@ def metadata(entity, about=None):
 class Sites:
     def __init__(self, browsers, config):
         self.browsers = browsers
+        policy = config.data.get("action_policy", {})
+        self.action_profile = policy.get("profile", "full") if isinstance(policy, dict) else "full"
         self.configured = self._configured(config.data.get("site_base_urls", []))
         self.cached = OrderedDict()
         self.refresh_locks = WeakValueDictionary()
@@ -168,7 +170,10 @@ class Sites:
                         if tab.url != url or tab.site is None:
                             tab.site = await self.probe(tab, url)
                         if tab.site:
-                            found.append(self.with_cached(tab.site))
+                            read_only = self.action_profile == "read_only" or tab.target_id in getattr(
+                                browser, "read_only_targets", ())
+                            found.append({**self.with_cached(tab.site), "action_policy_profile": self.action_profile,
+                                          "tab_mode": "read_only" if read_only else "write_enabled"})
                     except OperationError:
                         skipped += 1
             return found, skipped
@@ -369,51 +374,65 @@ class Sites:
             output = {"tab_id": tab_id, "screen_id": screen}
             result = await read()
             if close:
+                tab.help_request = None
                 if result.get("close"):
                     await tab.click(result["close"])
                     closed = await wait_for(read, lambda item: item["state"] == "help_closed", .7)
                     return {**output, "state": "help_closed" if closed else "help_close_unconfirmed"}
                 return {**output, "state": result["state"]}
-            if result["state"] in {"help_closed", "help_pending", "help_topic_found"}:
+            request = getattr(tab, "help_request", None)
+            identity = (tab.navigation_epoch, screen, topic)
+            if request and request["identity"] == identity and result["state"] != "section_observed":
+                result = await self.follow_help(tab, base, read, request, wait_ms, topic)
+            elif result["state"] in {"help_closed", "help_pending", "help_topic_found"}:
                 seen = {child.target_id for child, _ in await tab.browser.targets()}
                 target = result.get("topic_point") if result["state"] == "help_topic_found" else result.get("opener")
+                request = {"identity": identity, "seen": seen, "before": result,
+                           "topic_clicked": bool(result["state"] == "help_topic_found" and target)}
                 if result["state"] != "help_pending" and target:
                     await tab.click(target)
                 elif result["state"] == "help_closed":
                     return {**output, "state": "help_unavailable"}
-                result = await self.follow_help(tab, base, read, seen, result, wait_ms, topic,
-                                                select_topic=not (result["state"] == "help_topic_found" and target))
+                result = await self.follow_help(tab, base, read, request, wait_ms, topic)
+            tab.help_request = request if result["state"] == "help_pending" else None
             return {**output, **{key: value for key, value in result.items()
                                  if key in {"state", "title", "sections", "excerpt", "url"}}}
 
-    async def follow_help(self, tab, base, observe_help, seen, before, wait_ms, topic, *, select_topic=True):
+    async def follow_help(self, tab, base, observe_help, request, wait_ms, topic):
         deadline = asyncio.get_running_loop().time() + wait_ms / 1000
+
         async def sample():
             result = await observe_help()
-            if result["state"] in {"help_observed", "section_observed", "help_topic_ambiguous",
-                                   "help_topic_unavailable", "screen_changed", "manual_dialog"} or (
-                    result["state"] == "help_topic_found" and result.get("topic_point")):
-                if not before.get("topic_point") or result.get("title") != before.get("title"):
+            state = result["state"]
+            if state in {"section_observed", "screen_changed", "manual_dialog", "help_topic_ambiguous"}:
+                return result
+            if request["topic_clicked"]:
+                if (result.get("title") and result.get("article_revision") and
+                        result["article_revision"] != request["before"].get("article_revision")):
+                    return {**result, "state": "help_opened"}
+            else:
+                if state in {"help_observed", "help_topic_unavailable"}:
                     return result
+                if state == "help_topic_found" and result.get("topic_point"):
+                    request.update(seen={child.target_id for child, _ in await tab.browser.targets()},
+                                   before=result, topic_clicked=True)
+                    await tab.click(result["topic_point"])
+                    return None
             children = [(child, link) for child, url in await tab.browser.targets()
-                        if child.opener_id == tab.target_id and child.target_id not in seen and (link := help_url(url, base))]
+                        if child.opener_id == tab.target_id and child.target_id not in request["seen"]
+                        and (link := help_url(url, base))]
             if len(children) == 1:
-                return await self.read_help_document(*children[0], topic=topic)
+                remaining = max(.01, deadline - asyncio.get_running_loop().time())
+                article = await self.read_help_document(*children[0], topic=topic, seconds=min(remaining, 3.5))
+                return article if article["state"] != "help_pending" else None
             if len(children) > 1:
                 return {"state": "help_targets_ambiguous"}
             return None
 
-        result = await wait_for(sample, bool, wait_ms / 1000)
-        if result and result.get("topic_point") and select_topic:
-            next_targets = {child.target_id for child, _ in await tab.browser.targets()}
-            await tab.click(result["topic_point"])
-            remaining = max(0, int((deadline - asyncio.get_running_loop().time()) * 1000))
-            return await self.follow_help(tab, base, observe_help, next_targets, result, remaining, None,
-                                          select_topic=False)
-        return result or {"state": "help_pending"}
+        return await wait_for(sample, bool, wait_ms / 1000) or {"state": "help_pending"}
 
     @staticmethod
-    async def read_help_document(tab, url, *, topic):
+    async def read_help_document(tab, url, *, topic, seconds=3.5):
         parts = parse_url(url)
         origin = origin_for(parts)
         args = f"{json.dumps(parts.path)}, {json.dumps(topic)}"
@@ -422,7 +441,7 @@ class Sites:
             return await tab.evaluate(f"({HELP_DOCUMENT})({args})", origin=origin)
 
         try:
-            data = await wait_for(sample, lambda item: item and item.get("title"), 3.5)
+            data = await wait_for(sample, lambda item: item and item.get("title"), seconds)
         except OperationError:
             data = None
-        return {"state": "help_opened", "url": url, **(data or {})}
+        return {"state": "help_opened" if data else "help_pending", "url": url, **(data or {})}

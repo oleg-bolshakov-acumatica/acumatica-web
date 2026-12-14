@@ -89,6 +89,7 @@ class Tab:
         self.opener_id = None
         self.dialog = None
         self.pending_dialog_reply = None
+        self.unconfirmed_action = None
         self.active_filters = {}
         self.observed_dirty = None
         self.draft = None
@@ -136,6 +137,9 @@ class Tab:
     async def enter_text(self, point, value):
         await self.click(point)
         await self.key("a", modifiers=2)
+        await self.replace_text(value)
+
+    async def replace_text(self, value):
         if value:
             await self.command("Input.insertText", {"text": value})
         else:

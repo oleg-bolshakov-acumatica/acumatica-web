@@ -124,6 +124,8 @@ Add a finding with an ID, the level, and a status. Move an item to done only aft
 - The 0.6.1 retest on Sales Demo build 27.150.0017 verified boolean checkbox reads and writes in both Add Budget Lines grids. The unchanged and stale-reference paths remain fixture regression checks.
 - Reading, editing, and quick search worked in the active dialog using the observed `dialog_ref`. The retest also confirmed refusal of a reference to a grid behind the active dialog.
 - Live verification of the follow-up confirmed numeric grid edits that return `updated` and exit the inline editor. A Cost dialog closed late after one click and the selected line appeared exactly once. The MCP reports the pending dialog command and guards against resending it. The cause of the application delay and the large dialog-grid read timeout remain open. See the [follow-up plan and verification](../implementation/workspace-feedback-remediation-plan.md#dialog-and-grid-edit-verification).
+- The workspace accepted 0.6.2 after a Change Order retest. The Cost dialog returned a pending result and finished after a follow-up wait, with one line added. The Cost Projection and WIP workflows exposed a critical focus defect in form editing, plus gaps in dropdown commit, filters, validation, readiness, and long-grid traversal. The [current remediation plan](../implementation/workspace-0.6.2-feedback-plan.md) prioritizes focus safety and covers the remaining findings from both scenarios.
+- The remediation is implemented and has Chrome fixture coverage for the affected controls. The live Change Order and WIP acceptance checks remain open. [Implementation and verification](../implementation/workspace-0.6.2-feedback-plan.md#implementation-and-verification)
 
 ## Technical review of 0.5.1
 

@@ -12,7 +12,9 @@
   "inline_credentials": true,
   "training_profiles": {},
   "record_keys": {},
+  "new_record_symbols": ["<NEW>"],
   "grid_key_aliases": {},
+  "filter_operator_labels": {},
   "action_policy": {"profile": "full", "allow": [], "deny": []},
   "site_base_urls": []
 }

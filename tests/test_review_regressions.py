@@ -39,6 +39,14 @@ class ActionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((result["state"], result["outcome"]), ("login_required", "unknown"))
         self.tab.click.assert_awaited_once()
 
+    async def test_observation_failure_preserves_dispatched_click(self):
+        self.ui.snapshot = AsyncMock(side_effect=[self.before, OperationError("tab_closed", "The tab closed.")])
+        result = await self.ui.invoke_action(self.tab.id, "AA100000", "Apply", screen_ref=self.ref)
+        self.assertEqual((result["state"], result["outcome"]), ("action_unconfirmed", "unknown"))
+        self.assertEqual(result["dispatch"]["click"], "sent")
+        self.assertEqual(result["pending_client_work"]["recent_command_dispatch"], {"command": "Apply", "click": "sent"})
+        self.tab.click.assert_awaited_once()
+
     async def test_only_the_same_context_confirms_the_observed_change(self):
         after = {**self.before, "fields": [{**self.before["fields"][0], "value": "Closed"}]}
         self.assertEqual((await self.invoke(after))["state"], "confirmed")
@@ -116,7 +124,67 @@ class ActionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.ui.observe_dialog_reply(self.tab, {**dialog, "dialog_ref": "dialog-2"}))
 
 
+class FieldFocusTests(unittest.IsolatedAsyncioTestCase):
+    async def test_focus_reset_after_select_all_prevents_native_input(self):
+        ui = Modern(None, SimpleNamespace(data={}))
+        point = {"x": 1, "y": 2}
+        target = {"state": "ready", "point": point, "editor_ref": "description"}
+        focused = {"state": "ready", "focused": True}
+        lost = {"state": "ready", "focused": False}
+        observe = AsyncMock(side_effect=[focused, lost, target, focused, lost])
+        tab = SimpleNamespace(click=AsyncMock(), key=AsyncMock(), replace_text=AsyncMock())
+        with self.assertRaises(OperationError) as failure:
+            await ui.guarded_text(tab, BASE, target, "Test description", observe)
+        self.assertEqual(failure.exception.details["code"], "field_focus_unconfirmed")
+        self.assertEqual(failure.exception.details["outcome"], "not_applied")
+        tab.replace_text.assert_not_awaited()
+
+    async def test_native_input_guard_blocks_commit_after_focus_change(self):
+        ui = Modern(None, SimpleNamespace(data={}))
+        ui.read = AsyncMock(return_value={"state": "observed", "focused": False, "blocked": True})
+        target = {"state": "ready", "point": {"x": 1, "y": 2}, "editor_ref": "description"}
+        observe = AsyncMock(side_effect=[{"state": "ready", "focused": True}, {"state": "ready", "armed": True}])
+        tab = SimpleNamespace(click=AsyncMock(), key=AsyncMock(), replace_text=AsyncMock())
+        self.assertFalse(await ui.guarded_text(tab, BASE, target, "Test description", observe))
+        tab.replace_text.assert_awaited_once_with("Test description")
+        self.assertEqual(ui.read.await_args.kwargs["token"], observe.await_args.args[0]["arm"])
+
+    async def test_changed_key_is_reported_before_waiting_for_the_description(self):
+        ui = Modern(None, SimpleNamespace(data={}))
+        key = {"name": "Ref", "view": "Doc", "container": "Header", "label": "Reference",
+               "role": "text", "value": "<NEW>"}
+        description = {**key, "name": "Description", "label": "Description", "value": ""}
+        before = {"state": "ready", "screen_id": "AA100000", "context": CONTEXT, "key_fields": ["Doc.Ref"],
+                  "fields": [key, description], "errors": []}
+        after = {**before, "fields": [{**key, "value": "Test description"}, description]}
+        ui.snapshot = AsyncMock(return_value=after)
+        tab = SimpleNamespace(id="t")
+        result = await ui.finish_edit(tab, BASE, before, description, "Test description", watch_key=True)
+        self.assertEqual(result["state"], "edit_misdirected")
+        self.assertEqual(result["changed_fields"][0]["name"], "Ref")
+        ui.snapshot.assert_awaited_once()
+
+
 class GridTests(unittest.IsolatedAsyncioTestCase):
+    async def test_paged_read_keeps_rows_with_reused_indexes(self):
+        tab = SimpleNamespace(id="t", lock=asyncio.Lock(), active_filters={})
+        grid = Grid(SimpleNamespace(tab=lambda _: tab))
+        grid.observed = AsyncMock(return_value=(BASE, {}, {}))
+        common = {"columns": [{"name": "ID", "filtered": False}], "quick_filter": None, "total": 4,
+                  "paged": True, "virtual": False, "remaining_rendered": False, "scroll": None}
+
+        def page(first, **extra):
+            return {**common, **extra, "rows": [
+                {"index": i, "row_id": f"row-{i}", "values": {"ID": str(first + i)}} for i in range(2)]}
+
+        grid.read_ready = AsyncMock(return_value=page(1, next_page=True))
+        grid.advance = AsyncMock(return_value=page(3, next_page=False, advanced_page=True))
+        ref = {"screen_id": "AA100000", "name": "Grid", "view": "", "container": ""}
+        result = await grid.read_grid(tab.id, ref, 4)
+        self.assertEqual([row["values"]["ID"] for row in result["rows"]], ["1", "2", "3", "4"])
+        self.assertEqual((result["coverage"], result["total_rows"], result["more_rows"]), ("paged_rows", 4, False))
+        grid.advance.assert_awaited_once()
+
     async def test_checkbox_updates_once_and_reuses_same_dialog_reference(self):
         tab = SimpleNamespace(id="t", lock=asyncio.Lock(), draft=None, network=set(),
                               observe_network=AsyncMock(), click=AsyncMock(), observed_dirty=None)
@@ -246,6 +314,23 @@ class SearchTests(unittest.IsolatedAsyncioTestCase):
             result = await sites.find_screen("t", query="Project", open=True)
         self.assertEqual(result["state"], "candidate")
         tab.click.assert_not_awaited()
+
+    async def test_pending_help_reuses_child_from_original_click(self):
+        tab = SimpleNamespace(target_id="parent", navigation_epoch=1, lock=asyncio.Lock(), dialog=None,
+                              command=AsyncMock(), click=AsyncMock())
+        child = SimpleNamespace(target_id="help", opener_id="parent")
+        url = BASE + "Help?PageID=topic"
+        tab.browser = SimpleNamespace(targets=AsyncMock(side_effect=[[], [], [(child, url)]]))
+        sites = Sites(SimpleNamespace(get_tab=lambda _: tab), SimpleNamespace(data={}))
+        sites.probe = AsyncMock(return_value={"base_url": BASE, "screen_id": "AA100000", "login_state": "signed_in"})
+        found = {"state": "help_topic_found", "article_revision": "a", "topic_point": {"x": 1, "y": 2}}
+        sites.read_help_document = AsyncMock(return_value={"state": "section_observed", "url": url, "title": "Topic"})
+        with patch("acumatica_proxy.sites.observe", new=AsyncMock(return_value=found)):
+            pending = await sites.get_screen_help("t", topic="Topic", wait_ms=0)
+            result = await sites.get_screen_help("t", topic="Topic", wait_ms=1000)
+        self.assertEqual((pending["state"], result["state"]), ("help_pending", "section_observed"))
+        self.assertEqual(result["url"], url)
+        tab.click.assert_awaited_once_with(found["topic_point"])
 
 
 class BenchmarkTests(unittest.TestCase):

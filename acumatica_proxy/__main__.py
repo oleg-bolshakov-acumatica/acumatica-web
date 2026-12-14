@@ -29,7 +29,7 @@ async def run(path):
     sites = Sites(browsers, config)
     training = Training(sites, config)
     modern = Modern(sites, config)
-    grids = Grid(modern, config.data.get("grid_key_aliases"))
+    grids = Grid(modern, config.data.get("grid_key_aliases"), config.data.get("filter_operator_labels"))
     diagnostics = Diagnostics(modern)
     operations = {"list_sites": sites.list_sites, "open_site": sites.open_site,
                   "get_site_info": sites.get_site_info, "sign_in_demo": training.sign_in_demo,

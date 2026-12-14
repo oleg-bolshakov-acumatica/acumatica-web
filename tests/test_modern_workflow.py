@@ -57,6 +57,7 @@ class FixtureTab:
         self.classic = False
         self.drop_after_save = False
         self.keyboard = []
+        self.focused_input = None
         self.submit_calls = 0
 
     async def targets(self):
@@ -76,6 +77,7 @@ class FixtureTab:
 
     async def click(self, point, *, count=1):
         event = point["x"]
+        self.focused_input = event
         if event == "insert":
             self.mode = "form"
             self.record = {"id": "", "description": "", "template": "", "billing": ""}
@@ -124,6 +126,9 @@ class FixtureTab:
     async def key(self, key, *, modifiers=0):
         pass
 
+    async def replace_text(self, value):
+        await self.enter_text({"x": self.focused_input}, value)
+
 
 class FixtureSites:
     def __init__(self, tab):
@@ -147,12 +152,15 @@ class FixtureModern(Modern):
         dialog = "Project Template" if tab.in_lookup else "Confirm template" if tab.template_confirmation else None
         common = {"state": "unsupported_ui" if tab.classic else "ready",
                   "screen_id": "PM301000", "context": dict(CONTEXT), "record": record, "busy": False,
+                  "screen_kind": tab.mode,
                   "dialog": dialog, "dialog_id": ("LoadFromTemplateDialog" if tab.template_confirmation else
                                                   "template-picker" if dialog else None),
                   "new_record": observed.get("id") == "<NEW>" or (tab.mode == "form" and tab.dirty and
                   observed.get("id") not in tab.stored and not observed.get("template")),
                   "errors": [], "dirty": tab.dirty, "save_enabled": tab.dirty, "save_status": tab.save_status}
         point = lambda name: {"point": {"x": name, "y": 0}}
+        if want == "text_guard_status":
+            return {"state": "observed", "delivered": True, "focused": True}
         if tab.template_confirmation:
             common["dialog_detail"] = {"message": "Creation of the project based on the selected template may take time.",
                                        "actions": [{"name": "Proceed", "label": "Proceed", "enabled": True}]}
@@ -171,7 +179,10 @@ class FixtureModern(Modern):
             return {**common, **point("proceed"), "action": {"name": "Proceed", "scope": "dialog", "aliases": []}}
         if want == "field":
             key = names[options["ref"]["name"]]
-            return {**common, **point("lookup" if options["lookup"] else key), "editor": "text", "value": observed[key]}
+            check = options.get("text_check") or {}
+            focused = tab.focused_input == key and check.get("editor_ref") == key
+            return {**common, **point("lookup" if options["lookup"] else key), "editor": "text", "value": observed[key],
+                    "editor_ref": key, "focused": focused, "armed": focused and bool(check.get("arm"))}
         if want == "lookup":
             if tab.lookup_reads_before_rows:
                 tab.lookup_reads_before_rows -= 1
@@ -196,7 +207,10 @@ class FixtureModern(Modern):
                     "screen_tab": {"name": name, "active": selected},
                     **point(name if tab.foreground else "covered")}
         if want == "grid_quick":
-            return {**common, **point("filter")}
+            check = options.get("text_check") or {}
+            focused = tab.focused_input == "filter" and check.get("editor_ref") == "filter"
+            return {**common, **point("filter"), "editor_ref": "filter", "quick_filter": tab.filter,
+                    "focused": focused, "armed": focused and bool(check.get("arm"))}
         if want in ("grid_record", "grid_read"):
             rows = [{"values": {"Project__ContractCD": item["id"], "Description": item["description"]},
                      "index": None, "rendered_key": item["id"]} for item in tab.stored.values()

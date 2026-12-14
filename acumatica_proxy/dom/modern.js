@@ -14,8 +14,27 @@
         el.matches(".disabled") || el.querySelector(":scope > .qp-tool-bar-button.disabled"));
     const inside = (url) => url.origin === root.origin &&
         (url.pathname === root.pathname.slice(0, -1) || url.pathname.startsWith(root.pathname));
+    const ownsFocus = (el, descendants = false) => {
+        if (!el?.isConnected) return false;
+        const active = el.getRootNode().activeElement;
+        if (active !== el && !((descendants || el.isContentEditable) && el.contains(active))) return false;
+        let page = el.ownerDocument;
+        while (page !== document) {
+            const frame = page.defaultView?.frameElement;
+            if (!frame || frame.getRootNode().activeElement !== frame) return false;
+            page = frame.ownerDocument;
+        }
+        return true;
+    };
     const docs = [document];
     if (!inside(location)) return {state: "tab_site_changed"};
+    if (options.want === "text_guard_status") {
+        const guard = globalThis.acumaticaMcpTextGuard;
+        if (!guard || guard.token !== options.token) return {state: "focus_guard_unavailable"};
+        const result = {state: "observed", delivered: guard.delivered, blocked: guard.blocked, focused: ownsFocus(guard.editor)};
+        guard.close();
+        return result;
+    }
     for (let i = 0; i < docs.length && docs.length < 8; i++) {
         for (const frame of all(docs[i], "iframe, frame")) {
             try {
@@ -49,7 +68,8 @@
     const gridSelector = 'qp-grid, [data-grid], [role="grid"], table[data-grid-name]';
     const markers = 'qp-field, qp-grid, [data-grid], [data-field], .top-bar-cont';
     const dialogs = 'ux-dialog, [role="dialog"], dialog[open], [aria-modal="true"], qp-panel[open]';
-    const modal = docs.flatMap((doc) => all(doc, dialogs)).at(-1);
+    const modalStack = docs.flatMap(doc => all(doc, dialogs));
+    const modal = modalStack.at(-1);
     const doc = modal?.ownerDocument || [...docs].reverse().find(item => item.querySelector(markers)) || document;
     const scope = modal || doc;
     const modern = docs.some(item => item.querySelector("qp-field, qp-grid, qp-fieldset, qp-screen, .qp-tool-bar"));
@@ -130,6 +150,16 @@
     const pickerSelector = ".drop-down__editor, select, [role=combobox]";
     const choicePicker = host => host.matches(pickerSelector) ? host : choose(all(host, pickerSelector)
         .filter(el => !el.parentElement?.closest(".drop-down__editor")));
+    const choiceValue = picker => {
+        if (!picker) return {};
+        if (picker.tagName === "SELECT") {
+            return {value: picker.value, caption: trim(picker.selectedOptions[0]?.textContent)};
+        }
+        const selected = picker.querySelector(".drop-down__text");
+        return {value: selected?.getAttribute("valueattr") ?? picker.getAttribute("data-value"),
+            caption: trim(selected?.getAttribute("valuetextattr") ?? selected?.innerText ??
+                picker.querySelector(".drop-down__display-text")?.value)};
+    };
     const editorKind = (host, editor, lookup) => {
         const component = host.matches(editorComponents) ? host : host.querySelector(editorComponents);
         const kind = component ? editorKinds[component.localName] : null;
@@ -161,8 +191,10 @@
             const selectorText = display?.matches(".qp-selector-link") ?
                 Array.from(display.childNodes).filter(node => node.nodeType === 3).map(node => node.textContent).join("").trim()
                 : display?.textContent;
+            const picker = choicePicker(host);
+            const choiceCaption = picker && picker.tagName !== "SELECT" ? choiceValue(picker).caption : null;
             const value = editor?.type === "checkbox" || editor?.type === "radio" ? editor.checked :
-                trim(host.getAttribute("data-selected-key") ?? editor?.value ?? editor?.textContent ??
+                trim(host.getAttribute("data-selected-key") ?? (choiceCaption || null) ?? editor?.value ?? editor?.textContent ??
                     display?.getAttribute("data-field-value") ?? selectorText, 1024);
             // An empty masked editor renders its placeholder (for example "__/__/____"). Report it as empty.
             const shown = typeof value === "string" && /^[_\/:.\-\s]*_[_\/:.\-\s]*$/.test(value) ? "" : value;
@@ -210,8 +242,9 @@
         !el.closest(gridSelector + ', header, [role=banner], qp-filter-box, [data-grid-filter]'))
         .map(editor => {
             const host = editor.closest("qp-field, [data-field]") || editor;
-            const identity = {...fieldIdentity(host, editor, "textbox"), label: label(editor) || label(host)};
-            return {host, editor, identity, value: trim(editor.value ?? editor.textContent, 1024)};
+            const identity = {...fieldIdentity(host, editor, "textbox"), label: label(host) || label(editor)};
+            return {host, editor, identity, value: trim(choiceValue(choicePicker(host)).caption ||
+                (editor.value ?? editor.textContent), 1024)};
         }).filter(item => identityMatch(item.identity, ref));
 
     const actions = (where) => all(where, '[data-cmd], [data-action], qp-tool-bar [role="command"], .top-bar-cont button, [role="toolbar"] button')
@@ -223,11 +256,6 @@
     const dirtyMarkers = all(doc, '[data-dirty="true"], [data-is-dirty="true"], .has-unsaved-changes');
     const cleanMarkers = all(doc, '[data-dirty="false"], [data-is-dirty="false"]');
     const saveStatus = all(doc, "[data-save-status]").at(-1)?.getAttribute("data-save-status");
-    const validation = all(scope, '[aria-invalid="true"], [role="alert"], [data-error-level="Error"], .err-level-icon-error')
-        .slice(0, 20).map(el => ({field: trim(el.name || el.id), message: trim(redact(
-            el.getAttribute("data-tooltip") || el.getAttribute("aria-errormessage") || el.innerText || "Validation error"))
-        }));
-    const errors = validation.filter(item => item.message);
     const busy = all(scope, '[aria-busy="true"], qp-loader-indicator, [data-loading="true"]').length > 0;
     const dialogLabel = modal ? redact(label(modal) ||
         trim(modal.querySelector("h1, h2, h3, [role=heading], ux-dialog-header")?.innerText) || "Dialog") : "";
@@ -275,22 +303,27 @@
     const configuredKeys = options.keys?.[topScreen];
     const keyFields = configuredKeys?.length ? configuredKeys : discoverKeys();
     const record = {};
-    const automaticRecordKey = /^<\s*NEW\s*>[\s_]*$/i;
+    const defaultDraftSymbol = /^<\s*NEW\s*>[\s_]*$/i;
+    const automaticRecordKey = value => (options.new_symbols || ["<NEW>"]).some(symbol =>
+        eq(symbol, "<NEW>") ? defaultDraftSymbol.test(value) : eq(symbol, value));
     for (const key of keyFields) {
         const keys = formFields.filter(item => eq(item.identity.name, key) ||
             eq(item.identity.view + "." + item.identity.name, key));
         if (keys.length === 1 && typeof keys[0].value === "string" && keys[0].value) {
-            const value = keys[0].value;
-            record[key] = automaticRecordKey.test(value) ? "<NEW>" : value;
+            const item = keys[0];
+            if (automaticRecordKey(item.value)) record[key] = "<NEW>";
+            // A selector in edit mode can show unfilled mask positions while binding its record.
+            else if (!(/_+$/.test(item.value) && item.editor?.closest(".qp-selector.edit-mode"))) record[key] = item.value;
         }
     }
     const newRecord = (!modal && all(doc, '[data-record-state="new"], [data-new-record="true"]').length > 0) ||
-        Object.values(record).includes("<NEW>") ||
-        (keyFields.length > 0 && keyFields.every(key => {
-            const item = fields.find(entry => eq(entry.identity.name, key) ||
-                eq(entry.identity.view + "." + entry.identity.name, key));
-            return item && !item.value && (item.lookup && !disabled(item.lookup) || item.editor && !disabled(item.editor));
-        }));
+        Object.values(record).includes("<NEW>");
+    const blankForm = !modal && all(doc, '[data-record-state="blank"]').length > 0;
+    const blankKeyEditors = !modal && keyFields.length > 0 && keyFields.every(key => {
+        const item = choose(fields.filter(entry => eq(entry.identity.name, key) ||
+            eq(entry.identity.view + "." + entry.identity.name, key)));
+        return item && !item.value && !disabled(item.editor || item.lookup);
+    });
 
     const point = (el, scroll = true) => {
         if (!visible(el)) return null;
@@ -311,6 +344,37 @@
         }
     };
     const locate = (el, detail = {}) => ({point: disabled(el) ? null : point(el), ...detail});
+    const choiceState = (picker, requested, captions = []) => {
+        if (!picker || picker.closest(".ReadOnly") || disabled(picker)) return {};
+        const native = picker.tagName === "SELECT";
+        const current = choiceValue(picker);
+        const matches = (value, caption) => Boolean(value && eq(value, requested) ||
+            caption && [requested, ...captions].some(text => eq(caption, text)));
+        const control_ref = renderId(picker);
+        const focused = ownsFocus(picker, true);
+        const selected = matches(current.value, current.caption);
+        const shown = native ? current.value : current.caption;
+        if (native) {
+            const choices = Array.from(picker.options).filter(el => !el.disabled && !el.hidden &&
+                !el.closest("optgroup[disabled]"));
+            const found = choices.map((el, index) => ({el, index})).filter(({el}) => matches(el.value, trim(el.textContent)));
+            const target = choose(found);
+            return {control_ref, focused, selected, shown, native, anchors: found.length, index: target?.index,
+                display: target?.el.value, point: point(picker), candidates: choices.slice(0, 12).map(el => trim(el.textContent))};
+        }
+        const paneId = picker.getAttribute("aria-controls") || (picker.id && picker.id + "_dd");
+        const pane = paneId && choose(all(picker.ownerDocument, "#" + CSS.escape(paneId)));
+        const opener = picker.querySelector(".buttonsCont") || picker;
+        if (!pane) return {control_ref, focused, selected, shown, opener: point(opener)};
+        const choices = all(pane, '.drop-down__option:not(.ddDisabled), [role=option]').filter(el => !disabled(el));
+        const caption = el => trim(el.querySelector(".drop-down__option-text:not(.ddItem--testdummy)")?.innerText ||
+            label(el) || el.innerText);
+        const found = choices.filter(el => matches(el.getAttribute("data-value"), caption(el)));
+        const option = choose(found);
+        return {control_ref, focused, selected, shown, anchors: found.length, open: true,
+            display: option ? caption(option) : null, point: point(option), dismiss: point(opener),
+            candidates: choices.slice(0, 12).map(caption)};
+    };
     const tabBars = () => all(scope, 'qp-tabbar, [role="tablist"]');
     const barName = (bar) => trim(bar.id || bar.getAttribute("aria-label"));
     const tabDescription = ({el, bar, name, active}) =>
@@ -366,7 +430,7 @@
         const caption = trim(el.innerText || el.getAttribute("title"));
         return {el, name: trim(el.getAttribute("key") || el.getAttribute("data-column") || caption || "column_" + (index + 1)),
             caption, filtered: el.classList.contains("filtered") || el.hasAttribute("data-filter-value"),
-            filterValue: el.getAttribute("data-filter-value")};
+            filterValue: el.getAttribute("data-filter-value"), sort: el.getAttribute("aria-sort")};
     });
     const renderId = el => {
         const state = globalThis.acumaticaMcpRenderIdentity ??= {elements: new WeakMap(), next: 0,
@@ -374,11 +438,50 @@
         if (!state.elements.has(el)) state.elements.set(el, state.prefix + "-" + ++state.next);
         return state.elements.get(el);
     };
-    const rowRefId = item => {
+    const textTarget = (editor, detail = {}) => {
+        if (disabled(editor)) return {...detail, point: null};
+        const editor_ref = renderId(editor);
+        const focused = ownsFocus(editor);
+        if (options.text_check) {
+            const verified = focused && editor_ref === options.text_check.editor_ref;
+            if (!verified || !options.text_check.arm) return {...detail, editor_ref, focused: verified};
+
+            globalThis.acumaticaMcpTextGuard?.close();
+            const events = new AbortController();
+            const guard = {editor, token: options.text_check.arm, delivered: false, blocked: false};
+            const timer = setTimeout(() => guard.close(), 15000);
+            guard.close = () => {
+                clearTimeout(timer);
+                events.abort();
+                if (globalThis.acumaticaMcpTextGuard === guard) delete globalThis.acumaticaMcpTextGuard;
+            };
+            const targetMatches = event => ownsFocus(editor) && event.composedPath().includes(editor);
+            const requireTarget = event => {
+                if (!targetMatches(event)) {
+                    guard.blocked = true;
+                    if (event.cancelable) event.preventDefault();
+                    event.stopImmediatePropagation();
+                }
+            };
+            const listener = {capture: true, signal: events.signal};
+            for (const page of docs) {
+                page.addEventListener("beforeinput", requireTarget, listener);
+                page.addEventListener("keydown", event => {
+                    if (event.key === "Backspace") requireTarget(event);
+                }, listener);
+                page.addEventListener("input", event => { if (targetMatches(event)) guard.delivered = true; }, listener);
+            }
+            globalThis.acumaticaMcpTextGuard = guard;
+            return {...detail, editor_ref, focused: true, armed: true};
+        }
+        return {...locate(editor, detail), editor_ref, focused};
+    };
+    const rowValueHash = item => {
         let hash = 0;
         for (const ch of JSON.stringify(item.values)) hash = (hash * 31 + ch.charCodeAt(0)) | 0;
-        return renderId(item.row) + "-" + (hash >>> 0).toString(36);
+        return (hash >>> 0).toString(36);
     };
+    const rowRefId = item => renderId(item.row) + "-" + rowValueHash(item);
     const gridCheckbox = cell => {
         const icon = choose(all(cell, "i.control-GridCheck, i.control-GridUncheck"));
         if (icon) return {control: cell, value: icon.classList.contains("control-GridCheck")};
@@ -394,7 +497,8 @@
         const names = new Set(cols.map(col => col.name));
         const indexed = all(grid, "tbody tr, [role=row]").filter(row =>
             row.querySelector('td:not(.row-selector), [role="gridcell"]') && !row.closest('[role="columnheader"], thead'));
-        const rawRows = indexed.slice(0, 201);
+        const rowLimit = options.want === "grid_read" ? Math.min(200, options.limit) : 201;
+        const rawRows = indexed.slice(0, rowLimit);
         const rows = rawRows.map(row => {
             const cells = Array.from(row.querySelectorAll(':scope > td:not(.row-selector), :scope > [role="gridcell"]:not(.row-selector)'));
             const values = {}, columns = options.want === "grid_cell" ? new Map() : null;
@@ -414,18 +518,66 @@
             return {row, values, columns, index: /^\d+$/.test(ordinal ?? "") ? Number(ordinal) : null,
                 rendered_key: trim(row.getAttribute("data-row-key"), 384) || null};
         });
-        const total = grid.getAttribute("aria-rowcount") || grid.querySelector('[aria-rowcount]')?.getAttribute("aria-rowcount");
+        const total = grid.getAttribute("data-total-rows") || grid.getAttribute("aria-rowcount") ||
+            grid.querySelector('[aria-rowcount]')?.getAttribute("aria-rowcount");
+        const counter = choose(all(grid, ".grid-pager .records-counter").filter(el => el.closest(gridSelector) === grid));
+        const range = trim(counter?.textContent).match(/^Records (\d+)[–-](\d+) of (\d+)$/i);
+        const displayedTotal = range && Number(range[1]) <= Number(range[2]) && Number(range[2]) <= Number(range[3])
+            ? Number(range[3]) : null;
         const scroller = grid.querySelector(".grid-content-wrap, [data-virtual-scroll]");
-        return {cols, rows, moreRendered: indexed.length > rawRows.length,
-            total: /^\d+$/.test(total ?? "") ? Number(total) : null, scroller};
+        return {cols, rows, renderedCount: indexed.length, moreRendered: indexed.length > rawRows.length,
+            total: /^\d+$/.test(total ?? "") ? Number(total) : displayedTotal, scroller};
     };
 
+    const validation = () => {
+        const issues = {errors: [], warnings: []};
+        const seen = new Set();
+        const nodes = all(scope, '[aria-invalid="true"], [role="alert"], [data-error-level], ' +
+            '.err-level-icon-Error, .err-level-icon-error, .err-level-icon-Warning, .err-level-icon-warning').slice(0, 80);
+        for (const el of nodes) {
+            const owner = el.closest("[data-error-level]") || el;
+            const level = trim(owner.getAttribute("data-error-level")).toLowerCase();
+            const kind = /^(2|3|warning|rowwarning)$/.test(level) || el.matches(".err-level-icon-Warning, .err-level-icon-warning")
+                ? "warnings" : "errors";
+            if (kind === "errors" && !/^(4|5|error|rowerror)$/.test(level) &&
+                !el.matches('[aria-invalid="true"], [role="alert"], .err-level-icon-Error, .err-level-icon-error')) continue;
+            const message = trim(redact(owner.getAttribute("data-tooltip") ||
+                el.getAttribute("aria-errormessage") || owner.innerText || (kind === "warnings" ? "Validation warning" : "Validation error")));
+            const cell = el.closest('td, [role="gridcell"]');
+            const row = el.closest('tr, [role="row"]');
+            const grid = row?.closest(gridSelector);
+            const item = {field: trim(el.name || owner.id), message};
+            if (grid && row) {
+                item.grid = gridIdentity(grid).name;
+                if (cell && !cell.matches(".row-selector")) {
+                    item.column = trim(cell.getAttribute("data-column") || header(grid)[Array.from(row.children)
+                        .filter(child => child.matches('td:not(.row-selector), [role="gridcell"]:not(.row-selector)')).indexOf(cell)]?.name);
+                }
+                const index = row.getAttribute("data-index") ?? row.getAttribute("aria-rowindex");
+                if (/^\d+$/.test(index ?? "")) item.row_index = Number(index);
+                if (row.hasAttribute("data-row-key")) item.rendered_key = trim(redact(row.getAttribute("data-row-key")));
+            }
+            const key = JSON.stringify([kind, item.grid, item.column, item.row_index, item.rendered_key,
+                item.grid ? null : item.field, message]);
+            if (message && !seen.has(key) && issues[kind].length < 20) {
+                seen.add(key);
+                issues[kind].push(item);
+            }
+        }
+        return issues;
+    };
+    const {errors, warnings} = validation();
+    const screenKind = saveButtons.length || keyFields.length && (newRecord || Object.keys(record).length) ? "form" :
+        gridOwners.length ? "grid" : fields.length ? "form" : "unknown";
     const common = {state, screen_id: topScreen, context, record, busy, modern, dialog: dialogLabel || null,
+        screen_kind: screenKind,
         dialog_id: dialogID || null, dialog_detail: dialogDetail, key_fields: keyFields, new_record: Boolean(newRecord), errors,
+        field_count: fields.length, blank_form: blankForm, blank_key_editors: blankKeyEditors,
         dialog_ref: modal ? renderId(modal) : null,
+        ...(warnings.length ? {warnings} : {}),
         dirty: dirtyMarkers.length > 0 ? true : cleanMarkers.length > 0 ? false : null,
         save_status: saveStatus || null, save_enabled: saveButtons.some(item => item.enabled),
-        grid_state: !modal || options.want === "snapshot" ? gridState() : []};
+        ...(options.want === "snapshot" ? {grid_state: gridState()} : {})};
     if (options.want === "screen_state") return common;
     if (options.want === "snapshot") {
         if (!modern) return {...common, fields: [], grids: [], actions: [], screen_kind: "unknown", truncated: false};
@@ -435,8 +587,7 @@
         const shownFields = fallbackFields.length ? [...fallbackFields,
             ...fields.filter(field => !fallbackFields.some(fallback => fallback.editor === field.editor))] : fields;
         const result = {...common, section: section ? label(section) || section.id : null,
-            screen_kind: keyFields.length && (newRecord || Object.keys(record).length) ? "form" :
-                gridOwners.length ? "grid" : fields.length ? "form" : "unknown",
+            screen_kind: screenKind,
             fields: items("fields", shownFields, 100)
                 .map(({host, identity, editor, lookup, value}) =>
                 ({...identity, value, editable: Boolean(editor && !disabled(editor)), lookup: Boolean(lookup),
@@ -557,23 +708,27 @@
     if (options.want === "visible") {
         const hasContainer = (el) => [el.id, el.getAttribute("wg-container"), el.getAttribute("data-container")]
             .some(value => value && eq(value, options.container));
-        const area = options.container ? choose(all(scope, "[id], [wg-container], [data-container]").filter(hasContainer)) : scope;
-        if (!area) return {...common, found: false};
+        const areas = options.container ? all(scope, "[id], [wg-container], [data-container]").filter(hasContainer) : [scope];
+        const outer = areas.filter(el => !areas.some(other => other !== el && other.contains(el)));
+        if (!outer.length) return {...common, found: false};
         const selector = 'button, qp-button, a[href], [role=button], [role=menuitem], [role=tab], [role=link], [data-cmd], ' +
             'input:not([type=hidden]):not([type=password]), select, textarea, [contenteditable=true]';
-        const caption = el => label(el) || (el.matches(textboxSelector) ? label(el.closest("qp-field, [data-field]")) : "") || el.innerText;
-        const controls = all(area, selector).filter((el, _, items) => !items.some(
+        const caption = el => (el.matches(editorSelector) ? label(el.closest("qp-field, [data-field]")) : "") ||
+            label(el) || el.innerText;
+        const controls = outer.flatMap(area => all(area, selector)).filter((el, _, items) => !items.some(
             other => other !== el && other.contains(el) && other.matches("button, qp-button, a[href], [role=button]")))
             .filter(el => safe(el) && trim(caption(el) || el.getAttribute("data-cmd") || el.id || el.name));
-        const walker = doc.createTreeWalker(area.body || area, 4);
         const parts = [];
         let length = 0;
-        for (let node = walker.nextNode(); node && length < 2200; node = walker.nextNode()) {
-            if (!node.textContent.trim() || !visible(node.parentElement) || !safe(node.parentElement) ||
-                node.parentElement.closest("script, style, template")) continue;
-            const part = redact(node.textContent).trim();
-            parts.push(part);
-            length += part.length + 1;
+        for (const area of outer) {
+            const walker = doc.createTreeWalker(area.body || area, 4);
+            for (let node = walker.nextNode(); node && length < 2200; node = walker.nextNode()) {
+                if (!node.textContent.trim() || !visible(node.parentElement) || !safe(node.parentElement) ||
+                    node.parentElement.closest("script, style, template")) continue;
+                const part = redact(node.textContent).trim();
+                parts.push(part);
+                length += part.length + 1;
+            }
         }
         return {...common, found: true, text: trim(redact(parts.join("\n")), 2000), truncated: controls.length > 50 || length > 2000,
             controls: controls.slice(0, 50).map(el => ({kind: el.getAttribute("role") || el.localName,
@@ -591,33 +746,15 @@
         const item = choose(candidates);
         if (!item) return {...common, candidates: candidates.slice(0, 8).map(x => x.identity)};
         const el = options.lookup ? item.lookup : item.editor;
-        return {...common, ...locate(el, {identity: item.identity, value: item.value, editor: el?.type || el?.tagName,
-            editor_kind: editorKind(item.host, item.editor, item.lookup)})};
+        const detail = {identity: item.identity, value: item.value, editor: el?.type || el?.tagName,
+            editor_kind: editorKind(item.host, item.editor, item.lookup)};
+        return {...common, ...(options.lookup ? locate(el, detail) : textTarget(el, detail))};
     }
     if (options.want === "field_choice") {
-        const field = choose(fields.filter(item => identityMatch(item.identity, options.ref)));
+        const field = choose(options.visible_editor ? visibleEditors(options.ref) :
+            fields.filter(item => identityMatch(item.identity, options.ref)));
         if (!field) return common;
-        const host = field.host;
-        const picker = choicePicker(host);
-        if (!picker || picker.closest(".ReadOnly") || disabled(picker)) return common;
-        if (picker.tagName === "SELECT") {
-            const optionsShown = Array.from(picker.options).filter(el => !el.disabled && !el.hidden &&
-                !el.closest("optgroup[disabled]"));
-            const matched = optionsShown.map((el, index) => ({el, index})).filter(({el}) =>
-                eq(el.value, options.value) || eq(el.textContent, options.value));
-            const chosen = choose(matched);
-            return {...common, anchors: matched.length, index: chosen?.index, selected: chosen?.el.selected || false,
-                display: trim(chosen?.el.value), native: true, point: point(picker),
-                candidates: optionsShown.slice(0, 12).map(el => trim(el.textContent))};
-        }
-        const popover = doc.getElementById(picker.getAttribute("aria-controls") || picker.id + "_dd");
-        if (!visible(popover)) return {...common, opener: point(picker.querySelector(".buttonsCont") || picker)};
-        const choices = all(popover, '.drop-down__option:not(.ddDisabled), [role=option]').filter(el => !disabled(el));
-        const caption = el => trim(el.querySelector(".ddItem")?.innerText || label(el) || el.innerText);
-        const matches = choices.filter(el => eq(caption(el), options.value) || eq(el.getAttribute("data-value"), options.value));
-        const selected = choose(matches);
-        return {...common, anchors: matches.length, display: selected ? caption(selected) : null,
-            point: point(selected), candidates: choices.slice(0, 12).map(caption), open: true};
+        return {...common, ...choiceState(choicePicker(field.host), options.value)};
     }
     if (options.want === "save") {
         if (options.requiresDraft && !newRecord) return {...common, state: "record_context_changed"};
@@ -653,36 +790,58 @@
         const choices = findGrid();
         const grid = choose(choices);
         if (!grid) return {...common, candidates: choices.slice(0, 8).map(gridIdentity)};
-        const {cols, rows, total, scroller, moreRendered} = gridData(grid);
         const quick = choose(all(grid, 'qp-filter-box input, [data-grid-filter] input, input[data-grid-filter]'));
-        const result = {...common, identity: gridIdentity(grid), columns: cols.slice(0, 40).map(({name, caption, filtered, filterValue}) =>
-            ({name, caption, filtered, filter_value: filterValue})), total, quick_filter: quick?.value ?? null,
+        const quick_filter = quick?.value ?? null;
+        if (options.want === "grid_quick") return {...common, quick_filter, ...textTarget(quick)};
+        const pager = choose(all(grid, ".grid-pager .pager-bars-cont, [data-grid-pager]")
+            .filter(el => el.closest(gridSelector) === grid));
+        const number = choose(all(pager || grid, "qp-numeric-pager").filter(el => el.closest(gridSelector) === grid));
+        const nextButtons = pager || number ? all(pager || grid, '[data-cmd], [data-action], [itemid], button').filter(el =>
+            el.closest(gridSelector) === grid &&
+            [el.getAttribute("data-cmd"), el.getAttribute("data-action"), el.getAttribute("itemid"), el.id, label(el)]
+                .some(name => eq(name, "nextPage") || eq(name, "Next Page"))) : [];
+        const next = choose(nextButtons.filter(el => !nextButtons.some(other => other !== el && other.contains(el))));
+        if (options.want === "grid_next_page") return {...common, ...locate(next)};
+        if (options.want === "grid_header") {
+            const cols = header(grid);
+            const col = choose(cols.filter(item => eq(item.name, options.column) || eq(item.caption, options.column)));
+            const trigger = col?.el.querySelector('[fs-icon], [data-column-filter], .control-ArrowDown');
+            return {...common, column_name: col?.name, trigger: Boolean(visible(trigger)), filter_dialog_id: grid.id && grid.id + "_fd",
+                ...locate(visible(trigger) ? trigger : col?.el)};
+        }
+        const {cols, rows, total, scroller, renderedCount, moreRendered} = gridData(grid);
+        const pageValue = (number || pager)?.querySelector("input")?.value;
+        const page = /^\d+$/.test(pageValue ?? "") ? Number(pageValue) : null;
+        const result = {...common, identity: gridIdentity(grid), columns: cols.slice(0, 40).map(({name, caption, filtered, filterValue, sort}) =>
+            ({name, caption, filtered, filter_value: filterValue, ...(sort ? {sort} : {})})), total, quick_filter,
             virtual: Boolean(scroller && rows.some(item => item.index !== null)),
-            paged: Boolean(grid.querySelector("qp-numeric-pager, [data-grid-pager]")),
+            paged: Boolean(pager || number), page, next_page: next ? !disabled(next) : null,
             empty: Boolean(all(grid, "qp-empty-message, [data-empty-grid]").length)};
         if (options.want === "grid_read") {
             const rowLimit = Math.min(200, options.limit);
             const output = [];
+            const windowSignature = [];
             let size = 0;
             for (const [position, observed] of rows.slice(0, rowLimit).entries()) {
-                const {values, index, rendered_key} = observed;
-                const item = {values, index: index ?? (result.virtual ? null : position), rendered_key, row_id: rowRefId(observed)};
+                const {index, rendered_key} = observed;
+                const values = options.columns?.length
+                    ? Object.fromEntries(options.columns.filter(name => Object.hasOwn(observed.values, name))
+                        .map(name => [name, observed.values[name]]))
+                    : observed.values;
+                const hash = rowValueHash(observed);
+                const item = {values, index: index ?? (result.virtual ? null : position), rendered_key,
+                    row_id: renderId(observed.row) + "-" + hash};
                 size += JSON.stringify(item).length;
                 if (size > 35000) break;
                 output.push(item);
+                windowSignature.push([item.index, rendered_key, hash]);
             }
             const rect = scroller?.getBoundingClientRect();
-            return {...result, rows: output,
+            return {...result, rows: output, rendered_count: renderedCount, window_signature: windowSignature,
+                response_limited: rows.length > output.length,
                 remaining_rendered: moreRendered || rows.length > output.length,
                 scroll: scroller && rect?.height ? {point: point(scroller, false), height: rect.height,
                     start: scroller.scrollTop, end: scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 2} : null};
-        }
-        if (options.want === "grid_quick") return {...result, ...locate(quick)};
-        if (options.want === "grid_header") {
-            const col = choose(cols.filter(item => eq(item.name, options.column) || eq(item.caption, options.column)));
-            const trigger = col?.el.querySelector('[fs-icon], [data-column-filter], .control-ArrowDown');
-            return {...result, column_name: col?.name, trigger: Boolean(visible(trigger)),
-                ...locate(visible(trigger) ? trigger : col?.el)};
         }
         const rowsWithKey = rows.filter((item, position) => options.reconcileRow && options.rowRenderedKey
             ? item.rendered_key === options.rowRenderedKey
@@ -768,28 +927,37 @@
             ...locate(choose(choices), {double: !optionChoices.length})};
     }
     if (options.want.startsWith("filter_") && modal?.matches(".filter-dialog, [data-grid-filter-dialog]")) {
+        const parent = modalStack.at(-2);
+        const parentRef = parent ? renderId(parent) : null;
+        if (parentRef !== options.filterParent || (options.filterDialog && common.dialog_ref !== options.filterDialog) ||
+                (options.filterID && modal.id !== options.filterID)) return common;
+        const filter_scope = common.dialog_ref;
         const cond = 'qp-drop-down, select, [role="combobox"]';
         const condition = modal.querySelector(".sorts-and-filters .editors " + cond.split(", ").join(", .sorts-and-filters .editors ") +
             ", [data-filter-condition]");
         if (options.want === "filter_condition") {
-            const buttons = all(modal, "[data-cmd], option").filter(el =>
+            const buttons = all(modal, ".conditions [data-cmd]").filter(el =>
                 eq(el.getAttribute("data-cmd") || el.value, options.token));
-            const native = condition?.tagName === "SELECT" ? Array.from(condition.options).map(el => el.value) : null;
-            return {...common, native, selected: condition?.value || null, direct: Boolean(buttons.length && !native),
-                ...locate(!native && choose(buttons) || condition)};
+            const button = choose(buttons);
+            if (button) return {...common, filter_scope, control_ref: renderId(button), direct: true,
+                selected: button.classList.contains("selected"), anchors: 1, ...locate(button)};
+            return {...common, filter_scope, ...choiceState(condition && choicePicker(condition), options.token, options.labels)};
         }
-        if (options.want === "filter_choice") {
-            const choices = docs.flatMap(page => all(page, '[role="option"], [data-value], qp-drop-down li'))
-                .filter(el => eq(el.getAttribute("data-value") || el.getAttribute("value"), options.token)
-                    || options.labels.some(text => eq(trim(el.innerText), text)));
-            return {...common, matches: choices.length, ...locate(choose(choices))};
+        if (options.want === "filter_value") {
+            const picker = choose(all(modal, ".default-control select, .default-control .drop-down__editor"));
+            if (picker) return {...common, filter_scope, choice: true, ...choiceState(picker, options.filterValue)};
+            const inputs = all(modal, ".default-control input:not([type=hidden]), input[data-filter-value]");
+            const editor = choose(inputs);
+            const reveal = !inputs.length && choose(all(modal, ".default-control .qp-selector-link-wrapper"));
+            return {...common, filter_scope, reveal: reveal ? point(reveal) : null,
+                ...textTarget(editor, {value: editor?.value})};
         }
-        if (options.want === "filter_value") return {...common,
-            ...locate(choose(all(modal, ".default-control input:not([type=hidden]), input[data-filter-value]")))};
-        const apply = all(modal, "qp-button, button, [data-cmd]").filter(el =>
-            /(?:^|_)ok$/i.test(el.id) || ["ok", "apply"].some(value => eq(command(el), value) || eq(label(el), value)));
-        const outer = apply.filter(el => !apply.some(other => other !== el && other.contains(el)));
-        return {...common, ...locate(choose(outer))};
+        const cancel = options.want === "filter_cancel";
+        const buttons = all(modal, "qp-button, button, [data-cmd]").filter(el =>
+            (cancel ? /(?:^|_)cancel$/i : /(?:^|_)ok$/i).test(el.id) ||
+            (cancel ? ["cancel"] : ["ok", "apply"]).some(value => eq(command(el), value) || eq(label(el), value)));
+        const outer = buttons.filter(el => !buttons.some(other => other !== el && other.contains(el)));
+        return {...common, filter_scope, ...locate(choose(outer))};
     }
     return common;
 })
