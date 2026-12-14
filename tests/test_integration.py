@@ -505,8 +505,8 @@ class ProcessTests(unittest.TestCase):
             period = facade.tool("set_field", tab_id=tab_id, field_ref=by_field["Type"], value="On Demand")
             self.assertEqual(period["state"], "updated")
             updated = facade.tool("set_grid_cell", tab_id=tab_id, grid_ref=control(info, info["grids"][0]),
-                                  key={"Task": "REVENUE"}, column="Amount", value="100.00")
-            self.assertEqual(updated["value"], "100.00")
+                                  key={"Task": "REVENUE"}, column="Amount", value="1000")
+            self.assertEqual((updated["state"], updated["value"]), ("updated", "1,000.00"))
             form_grid = control(info, info["grids"][0])
             self.check_dialog_grid_checkboxes(facade, tab_args, info["record_ref"], form_grid, control)
             action = facade.tool("invoke_action", tab_id=tab_id, screen_id="PM301000", command="Activate",

@@ -76,6 +76,45 @@ class ActionTests(unittest.IsolatedAsyncioTestCase):
             self.ui.guard_reference(self.tab, BASE, before, ref, for_write=True)
         self.assertEqual(error.exception.details["code"], "stale_reference")
 
+    def dialog(self):
+        dialog = {**self.before, "dialog": "Select Lines", "dialog_ref": "dialog-1", "dialog_id": "lines"}
+        self.ui.snapshot = AsyncMock(return_value=dialog)
+        self.ui.read.return_value.update(dialog_result="ok",
+                                         action={"name": "Apply", "scope": "dialog", "aliases": []})
+        return dialog
+
+    async def test_dialog_close_waits_after_a_data_change(self):
+        dialog = self.dialog()
+
+        async def watch(_, done, *, seconds):
+            self.assertGreater(seconds, 2.5)
+            self.assertFalse(done({**dialog, "save_enabled": True}))
+            closed = {**dialog, "dialog": None, "dialog_ref": None, "save_enabled": True}
+            self.assertTrue(done(closed))
+            return closed, True
+
+        self.ui.wait = watch
+        result = await self.ui.invoke_action(self.tab.id, "AA100000", "Apply", scope="dialog", screen_ref=self.ref)
+        self.assertEqual(result["state"], "observed_transition")
+        self.assertIsNone(result["dialog"])
+        self.assertEqual(self.ui.read.await_args.kwargs["expectedDialogRef"], "dialog-1")
+        self.tab.click.assert_awaited_once()
+
+    async def test_dialog_timeout_exposes_work_after_one_fallback_click(self):
+        dialog = self.dialog()
+        self.tab.network.add("site-request")
+        editors = [{"grid": "Lines", "focused": False}]
+        self.ui.wait = AsyncMock(return_value=({**dialog, "grid_editors": editors}, False))
+        result = await self.ui.press_control(self.tab.id, "AA100000", "Apply", role="button", screen_ref=self.ref)
+        self.assertEqual((result["state"], result["outcome"]), ("dialog_still_open", "unknown"))
+        self.assertEqual(result["pending_client_work"], {
+            "visible_grid_editors": editors, "active_site_requests": 1, "pending_dialog_command": "Apply",
+        })
+        replay = await self.ui.invoke_action(self.tab.id, "AA100000", "Apply", scope="dialog", screen_ref=self.ref)
+        self.assertEqual((replay["state"], replay["outcome"]), ("dialog_reply_pending", "unknown"))
+        self.tab.click.assert_awaited_once()
+        self.assertIsNone(self.ui.observe_dialog_reply(self.tab, {**dialog, "dialog_ref": "dialog-2"}))
+
 
 class GridTests(unittest.IsolatedAsyncioTestCase):
     async def test_checkbox_updates_once_and_reuses_same_dialog_reference(self):
@@ -158,6 +197,27 @@ class GridTests(unittest.IsolatedAsyncioTestCase):
         for call in ui.read.await_args_list:
             self.assertEqual(call.kwargs["key"], {"ID": "A"})
             self.assertIsNone(call.kwargs["rowIndex"])
+
+    async def test_standard_grid_commits_and_recovers_a_replaced_row_by_rendered_key(self):
+        tab = SimpleNamespace(lock=asyncio.Lock(), observe_network=AsyncMock(), enter_text=AsyncMock(),
+                              key=AsyncMock(), network=set())
+        before = {"state": "ready", "errors": []}
+        target = {**before, "busy": False, "matches": 1, "column": "Amount", "row_index": 0, "value": "1.00",
+                  "row_values": {"Amount": "1.00"}, "edit_point": {"x": 1, "y": 2}, "editor": "qp-number-editor",
+                  "standard_grid_editor": True, "grid_editor_open": True, "row_render_id": "row-a",
+                  "rendered_key": "A", "unique_rendered_key": True}
+        after = {**target, "row_index": 1, "row_render_id": "row-b", "edit_point": None, "grid_editor_open": False,
+                 "value": "3,000.00", "row_values": {"Amount": "3,000.00"}}
+        ui = Modern(None, SimpleNamespace(data={}))
+        ui.tab = lambda _: tab
+        ui.require_write = lambda *args: None
+        ui.read = AsyncMock(side_effect=[target, target, after])
+        grid = Grid(ui)
+        grid.observed = AsyncMock(return_value=(BASE, before, {}))
+        result = await grid.set_grid_cell("t", {}, "Amount", "3000", row_index=0, row_id="observed-row")
+        self.assertEqual((result["state"], result["row_index"], result["value"]), ("updated", 1, "3,000.00"))
+        tab.key.assert_awaited_once_with("Enter", modifiers=2)
+        self.assertEqual([call.kwargs["reconcileRow"] for call in ui.read.await_args_list], [False, False, True])
 
     async def test_budget_keeps_grid_coverage_and_metrics_when_row_is_too_wide(self):
         width = 25

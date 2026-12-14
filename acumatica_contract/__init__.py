@@ -5,7 +5,7 @@ import re
 
 
 SERVICE = "acumatica-site-mcp"
-VERSION = "0.6.1"
+VERSION = "0.6.2"
 CONTRACT_VERSION = 1
 MAX_MESSAGE = 1024 * 1024
 MAX_CALL_SECONDS = 120

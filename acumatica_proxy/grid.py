@@ -59,6 +59,8 @@ class Grid:
         if ref.get("dialog_ref") != dialog_ref or (before.get("dialog") and not dialog_ref):
             raise OperationError("stale_reference", "Inspect the active scope again and use its current grid reference.")
         guard = self.ui.guard_reference(tab, base, before, ref, for_write=for_write)
+        if for_write and self.ui.observe_dialog_reply(tab, before):
+            raise OperationError("dialog_reply_pending", "Observe the previous dialog command before editing its grid.")
         return base, before, {**guard, "expectedGridDialog": dialog_ref}
 
     async def set_grid_cell(self, tab_id, grid_ref, column, value, key=None, row_index=None, row_id=None, editor_role=None):
@@ -74,10 +76,11 @@ class Grid:
             row = {"key": key or {}, "rowIndex": row_index}
             render_id = rendered_key = None
 
-            async def read(observe_only=False):
+            async def read(observe_only=False, *, reconcile=False):
                 return await self.ui.read(tab, base, "grid_cell", ref=grid_ref, column=column,
                                           observe_only=observe_only, editor_role=editor_role, rowId=row_id,
                                           rowRenderId=render_id, rowRenderedKey=rendered_key,
+                                          reconcileRow=reconcile,
                                           **row, **guard)
 
             target = await read(boolean)
@@ -99,6 +102,7 @@ class Grid:
                 render_id, rendered_key = target.get("row_render_id"), target.get("rendered_key")
                 if not render_id:
                     raise OperationError("grid_cell_unresolved", "The row has no verifiable rendered identity.")
+            can_reconcile = bool(rendered_key and target.get("unique_rendered_key"))
             previous_row = target.get("row_values") or {}
             if target.get("value") == expected:
                 return {"tab_id": tab_id, "state": "unchanged", "value": expected}
@@ -114,6 +118,8 @@ class Grid:
             editor = (target or {}).get("editor")
             if not checkbox and (not target or not target.get("edit_point") or editor not in {
                     "text", "number", "textarea", "qp-number-editor", "qp-mask-editor", "qp-datetime-edit"}):
+                if target and target.get("grid_editor_open"):
+                    raise OperationError("grid_editor_left_open", "Inspect the open grid editor before running another command.")
                 raise OperationError("unsupported_grid_editor", "Inspect this cell's active editor in Chrome.")
             await tab.observe_network()
             target = await read(not checkbox)
@@ -132,7 +138,7 @@ class Grid:
 
             def committed(item):
                 return (item["state"] == "ready" and item.get("matches") == 1 and item.get("column") == column
-                        and not item.get("edit_point")
+                        and not (item.get("edit_point") or item.get("grid_editor_open"))
                         and matches_cell(item.get("value"), expected, editor))
 
             try:
@@ -140,14 +146,20 @@ class Grid:
                     await tab.click(point)
                 else:
                     await tab.enter_text(point, expected)
-                    await tab.key("Tab")
+                    if target.get("standard_grid_editor"):
+                        # The Modern UI grid commits the row and exits its inline editor on Ctrl+Enter.
+                        await tab.key("Enter", modifiers=2)
+                    else:
+                        await tab.key("Tab")
                 result, settled = await self.ui.wait(
-                    lambda: read(True),
+                    lambda: read(True, reconcile=can_reconcile),
                     lambda item: item["state"] != "ready" or item.get("errors") != before.get("errors")
                     or (not item["busy"] and not tab.network and committed(item)))
             except OperationError:
                 result, settled = None, False
             output = {"tab_id": tab_id, "state": "grid_edit_unconfirmed", "outcome": "unknown"}
+            if result and result.get("grid_editor_open"):
+                output["editor_left_open"] = True
             if result and result.get("errors") and result["errors"] != before["errors"]:
                 return {"tab_id": tab_id, "state": "validation_failed", "errors": result["errors"]}
             if settled and result and committed(result):

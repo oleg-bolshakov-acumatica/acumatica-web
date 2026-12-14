@@ -243,12 +243,19 @@
             app.querySelector("#amount").ondblclick = ({currentTarget: cell}) => {
                 if (cell.firstElementChild) return;
                 const value = cell.textContent;
+                const inline = document.createElement("qp-inline-field");
+                inline.className = "qp-number-editor-inline";
                 const editor = document.createElement("input");
-                editor.dataset.gridEditor = "true";
-                editor.value = value;
-                cell.replaceChildren(editor);
+                editor.className = "qp-float";
+                editor.value = value.replaceAll(",", "");
+                inline.appendChild(editor);
+                cell.replaceChildren(inline);
                 editor.focus();
-                editor.addEventListener("blur", () => { cell.textContent = editor.value; }, {once: true});
+                editor.onkeydown = event => {
+                    if (event.key === "Enter" && event.ctrlKey) {
+                        cell.textContent = Number(editor.value).toLocaleString("en-US", {minimumFractionDigits: 2});
+                    }
+                };
             };
             const showLines = app.querySelector('[data-cmd="ShowLines"]');
             toolbar.appendChild(showLines);
@@ -265,7 +272,7 @@
                     '<td><input type="checkbox" aria-label="Notify"></td></tr>' +
                     '<tr data-index="1"><td>COST</td><td class="read-only"><i class="ac control-GridCheck"></i></td>' +
                     '<td><input type="checkbox" disabled aria-label="Notify"></td></tr>' +
-                    '</tbody></table></qp-grid><button>Close</button>';
+                    '</tbody></table></qp-grid><button dialog-result="Cancel">Close</button>';
                 app.appendChild(panel);
                 const checkbox = panel.querySelector(".control-GridUncheck");
                 checkbox.parentElement.onclick = () => {

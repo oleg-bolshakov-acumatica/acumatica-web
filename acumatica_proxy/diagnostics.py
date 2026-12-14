@@ -151,6 +151,9 @@ class Diagnostics:
         screen = await self.ui.inspect_screen(tab_id, {"kind": "actions", "limit": 1})
         output = {"tab_id": tab_id, "state": "diagnosed", "screen": compact(screen),
                   "errors": screen.get("errors", []), "dialog_detail": screen.get("dialog_detail")}
+        work = self.ui.pending_client_work(self.ui.tab(tab_id), screen)
+        if work:
+            output["pending_client_work"] = work
         sections = {"operation": lambda: self.get_operation_status(tab_id),
                     "versions": lambda: self.ui.sites.get_site_info(tab_id)}
         if include_trace:

@@ -313,6 +313,29 @@ class Modern:
                                           role=role, screen_ref=screen_ref)
         return {**result, "path": "fallback"}
 
+    @staticmethod
+    def observe_dialog_reply(tab, screen):
+        reply = getattr(tab, "pending_dialog_reply", None)
+        errors = screen.get("errors")
+        if reply and screen["state"] == "ready" and (
+                screen.get("dialog_ref") != reply["ref"] or (errors and errors != reply["errors"])):
+            tab.pending_dialog_reply = reply = None
+        return reply
+
+    @classmethod
+    def pending_client_work(cls, tab, screen, *, since=None):
+        work = {}
+        if screen.get("grid_editors"):
+            work["visible_grid_editors"] = screen["grid_editors"]
+        if tab.network:
+            work["active_site_requests"] = len(tab.network)
+        reply = cls.observe_dialog_reply(tab, screen)
+        if reply:
+            work["pending_dialog_command"] = reply["command"]
+        if since is not None and tab.network_epoch != since:
+            work["site_requests_started"] = tab.network_epoch - since
+        return work
+
     async def read_visible(self, tab_id, scope="screen", container=None):
         """Fallback: the rendered text and controls of the active dialog, the screen, or one container."""
         tab = self.tab(tab_id)
@@ -358,11 +381,22 @@ class Modern:
             elif record_ref is None:
                 raise OperationError("action_scope_required", "Supply the observed shared screen reference as screen_ref.")
 
+            dialog = before.get("dialog")
+            dialog_ref = before.get("dialog_ref")
+            pending = self.observe_dialog_reply(tab, before)
+            if pending:
+                return {"tab_id": tab_id, "screen_id": screen_id, "command": command, "dialog": dialog,
+                        "state": "dialog_reply_pending", "outcome": "unknown",
+                        "pending_client_work": self.pending_client_work(tab, before),
+                        "hint": "Observe the previous dialog command before sending further input."}
+            if dialog or expect:
+                await tab.observe_network()
+
             async def read():
                 return await self.read(tab, base, "command", screen=screen_id, expectedContext=before["context"],
                                        expectedKey=self.record_key(before), command=command, scope=scope,
-                                       container=container, role=role, expectedDialog=before.get("dialog"),
-                                       expectedDialogId=before.get("dialog_id"))
+                                       container=container, role=role, expectedDialog=dialog,
+                                       expectedDialogId=before.get("dialog_id"), expectedDialogRef=dialog_ref)
 
             choice = await read()
             self.require_ready(choice, allow_dialog=scope in ("dialog", "visible"))
@@ -387,6 +421,8 @@ class Modern:
                 raise OperationError("control_unavailable", "The resolved command has no rendered identity.")
             self.check_command(tab_id, resolved["name"], resolved["scope"], tab=tab, aliases=resolved["aliases"])
             output = {"tab_id": tab_id, "screen_id": screen_id, "command": command}
+            close_expected = bool(dialog and choice.get("dialog_result") in {"ok", "cancel", "yes", "no", "close"})
+            network_epoch = getattr(tab, "network_epoch", None)
             wanted = None
             if expect:
                 wanted = (expect["field"], self.expected_value(expect["value"]))
@@ -405,27 +441,48 @@ class Modern:
                 return (observed is not None and field_key(observed) == field_key(prior_field)
                         and self.expected_value(observed["value"]) == wanted[1])
 
+            def dialog_changed(item):
+                return item.get("dialog_ref") != dialog_ref or item.get("dialog") != dialog
+
             def transition(item):
+                if close_expected:
+                    return item["state"] == "ready" and (
+                        dialog_changed(item) or bool(item.get("errors") and item["errors"] != before["errors"])
+                        or item.get("screen_id") != screen_id or item.get("context") != before["context"])
                 if wanted and can_confirm:
                     return item["state"] == "ready" and (
-                        not same_record(item) or item.get("dialog") != before.get("dialog") or
+                        not same_record(item) or dialog_changed(item) or
                         item.get("errors") != before["errors"] or expectation_met(item))
-                return bool(item.get("dialog") != before.get("dialog") or item.get("errors") != before["errors"] or
+                return bool(dialog_changed(item) or item.get("errors") != before["errors"] or
                             item.get("screen_id") != screen_id or item.get("record_ref") != before["record_ref"] or
                             changed_fields(before, item) or grid_changes(before, item) or
                             item.get("save_enabled") != before["save_enabled"])
 
+            def dialog_outcome(state, after):
+                work = self.pending_client_work(tab, after or before, since=network_epoch)
+                return {**output, "state": state, "outcome": "unknown", "dialog": (after or before).get("dialog"),
+                        **({"pending_client_work": work} if work else {}),
+                        "hint": "Observe the dialog and verify the command result before sending further input."}
+
+            if close_expected and dialog_ref:
+                tab.pending_dialog_reply = {"ref": dialog_ref, "command": resolved["name"], "errors": before["errors"]}
             try:
-                if wanted and can_confirm:
-                    await tab.observe_network()
                 await tab.click(point)
                 after, observed = await self.wait(lambda: self.snapshot(tab, base), transition,
-                                                  seconds=10 if wanted else 2.5)
+                                                  seconds=10 if wanted else 8 if dialog else 2.5)
             except OperationError:
+                if dialog:
+                    return dialog_outcome("dialog_action_unconfirmed", None)
                 return {**output, "state": "action_unconfirmed", "outcome": "unknown"}
+            if after:
+                self.observe_dialog_reply(tab, after)
             if after and after["state"] in TERMINAL:
                 return {**output, "state": after["state"], "outcome": "unknown", "screen": compact(after)}
             if not observed or not after:
+                if dialog:
+                    same_dialog = after and not dialog_changed(after)
+                    state = "dialog_still_open" if close_expected and same_dialog else "dialog_action_unconfirmed"
+                    return dialog_outcome(state, after)
                 return {**output, "state": "expectation_not_observed" if wanted else "action_dispatched",
                         "outcome": "unknown"}
             if after.get("errors") and after["errors"] != before["errors"]:
@@ -478,7 +535,8 @@ class Modern:
                     return not data.get("dialog") and not data.get("busy")
                 if kind == "grid_rows":
                     return rows_met(data) and not data.get("busy")
-                return not data.get("busy") and not tab.network
+                return (not data.get("busy") and not tab.network and not data.get("grid_editors")
+                        and not self.observe_dialog_reply(tab, data))
 
             await tab.observe_network()
             start = perf_counter()

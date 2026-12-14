@@ -121,8 +121,9 @@ Add a finding with an ID, the level, and a status. Move an item to done only aft
 
 ## Workspace feedback on 2026-12-14
 
-- The Change Order acceptance scenario exposed checkbox cells rendered as icons. `read_grid` now reads their boolean value and `set_grid_cell` sets the requested state with one verified click. A repeated request for the same state returns `unchanged`.
-- Reading, editing, and quick search now support a grid in the active dialog. The shared reference binds those operations to the observed dialog and the underlying screen context. The regression fixture covers the same grid name in the form and dialog, and a stale reference after reopening the dialog. Live acceptance on the demo build remains open.
+- The 0.6.1 retest on Sales Demo build 27.150.0017 verified boolean checkbox reads and writes in both Add Budget Lines grids. The unchanged and stale-reference paths remain fixture regression checks.
+- Reading, editing, and quick search worked in the active dialog using the observed `dialog_ref`. The retest also confirmed refusal of a reference to a grid behind the active dialog.
+- Live verification of the follow-up confirmed numeric grid edits that return `updated` and exit the inline editor. A Cost dialog closed late after one click and the selected line appeared exactly once. The MCP reports the pending dialog command and guards against resending it. The cause of the application delay and the large dialog-grid read timeout remain open. See the [follow-up plan and verification](../implementation/workspace-feedback-remediation-plan.md#dialog-and-grid-edit-verification).
 
 ## Technical review of 0.5.1
 

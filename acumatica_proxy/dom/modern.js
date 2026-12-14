@@ -242,8 +242,17 @@
 
     const dialogButtons = modal ? all(modal, "qp-button, button, [data-cmd]").filter(
         (el, _, items) => !items.some(other => other !== el && other.contains(el))) : [];
-    const dialogDetail = modal ? {message: trim(redact(modal.innerText), 400), actions: dialogButtons.slice(0, 8).map(el =>
-        ({name: command(el), label: trim(el.getAttribute("caption") || label(el)), enabled: !disabled(el)}))} : null;
+    const dialogResult = el => {
+        const reply = trim(el?.closest("[dialog-result]")?.getAttribute("dialog-result")).toLowerCase();
+        return reply || (el?.closest("ux-dialog-header") && /_closer$/i.test(el.id) ? "close" : "");
+    };
+    const ownDialogButtons = dialogButtons.filter(el => !el.closest(gridSelector));
+    const isDialogReply = el => Boolean(dialogResult(el) || el.closest("footer, ux-dialog-footer"));
+    const orderedReplies = [...ownDialogButtons.filter(isDialogReply), ...ownDialogButtons.filter(el => !isDialogReply(el))];
+    const dialogDetail = modal ? {message: trim(redact(modal.innerText), 400),
+        actions: orderedReplies.slice(0, 8).map(el => ({
+            name: command(el), label: trim(redact(label(el) || el.innerText)), enabled: !disabled(el),
+        })), actions_truncated: orderedReplies.length > 8} : null;
 
     // Key fields: configured by the operator for a ScreenID, otherwise discovered from the form. A keyed form shows
     // record navigation, and its key is the leading run of header fields that ends with a selector.
@@ -416,7 +425,7 @@
         dialog_ref: modal ? renderId(modal) : null,
         dirty: dirtyMarkers.length > 0 ? true : cleanMarkers.length > 0 ? false : null,
         save_status: saveStatus || null, save_enabled: saveButtons.some(item => item.enabled),
-        grid_state: modal ? [] : gridState()};
+        grid_state: !modal || options.want === "snapshot" ? gridState() : []};
     if (options.want === "screen_state") return common;
     if (options.want === "snapshot") {
         if (!modern) return {...common, fields: [], grids: [], actions: [], screen_kind: "unknown", truncated: false};
@@ -444,6 +453,12 @@
                             gridIdentity(el.closest(gridSelector)).name} : {})} : {})})),
             truncated: fields.length > 100 || gridOwners.length > 24 || buttons.length > 60,
         };
+        const gridEditors = docs.flatMap(page => all(page, "qp-grid qp-inline-field, [data-grid-editor]"))
+            .filter(editor => editor.closest(gridSelector)).slice(0, 8).map(editor => ({
+            grid: gridIdentity(editor.closest(gridSelector)).name,
+            focused: editor.contains(editor.ownerDocument.activeElement),
+        }));
+        if (gridEditors.length) result.grid_editors = gridEditors;
         if (kind === "tabs") result.tabs = tabBars().flatMap(bar => tabOptions(bar).entries.map(tabDescription));
         return kind ? compactSnapshot(result, options.target) : result;
     }
@@ -482,7 +497,8 @@
         const fallback = options.scope === "visible";
         const inDialog = options.scope === "dialog" || (fallback && Boolean(modal));
         if (state !== "ready" || Boolean(modal) !== inDialog) return common;
-        if ((options.expectedDialog ?? null) !== common.dialog || (options.expectedDialogId ?? null) !== common.dialog_id) {
+        if ((options.expectedDialog ?? null) !== common.dialog || (options.expectedDialogId ?? null) !== common.dialog_id ||
+                (options.expectedDialogRef ?? null) !== common.dialog_ref) {
             return {...common, state: "record_context_changed"};
         }
         const roleSelectors = {
@@ -519,6 +535,7 @@
         if (direct.length) {
             const choice = choose(direct);
             return {...common, point: point(choice, fallback), action: actionIdentity(choice, actionScope(choice)),
+                dialog_result: inDialog ? dialogResult(choice) : "",
                 candidates: direct.slice(0, 8).map(command)};
         }
         if (fallback) {
@@ -667,7 +684,9 @@
             return {...result, column_name: col?.name, trigger: Boolean(visible(trigger)),
                 ...locate(visible(trigger) ? trigger : col?.el)};
         }
-        const rowsWithKey = rows.filter((item, position) => options.rowIndex !== undefined && options.rowIndex !== null
+        const rowsWithKey = rows.filter((item, position) => options.reconcileRow && options.rowRenderedKey
+            ? item.rendered_key === options.rowRenderedKey
+            : options.rowIndex !== undefined && options.rowIndex !== null
             ? (item.index ?? position) === options.rowIndex && (options.rowRenderId ?
                 options.rowRenderId === renderId(item.row) && options.rowRenderedKey === item.rendered_key :
                 options.rowId === rowRefId(item))
@@ -684,6 +703,9 @@
                 row_render_id: row ? renderId(row) : null,
                 rendered_key: match?.rendered_key ?? null,
                 row_index: match ? (match.index ?? rows.indexOf(match)) : null};
+            if (match?.rendered_key) {
+                answer.unique_rendered_key = rows.filter(item => item.rendered_key === match.rendered_key).length === 1;
+            }
             const readOnly = disabled(cell) || cell?.classList.contains("read-only");
             const link = cell?.querySelector('a[href], [role="link"], [data-record-link]');
             if (entry?.check) {
@@ -694,11 +716,18 @@
                         ? point(control) : null};
             }
             if (!cell || readOnly || link) return answer;
+            const inline = choose(all(cell, "qp-inline-field"));
             const editor = choose(all(cell, options.editor_role === "textbox" ? textboxSelector :
                 'qp-inline-field input:not([type=hidden]), input[data-grid-editor], textarea').filter(safe));
+            answer.grid_editor_open = Boolean(all(grid, "qp-inline-field, [data-grid-editor]").length);
+            answer.standard_grid_editor = Boolean(inline && grid.matches("qp-grid"));
             if (editor && !disabled(editor)) {
-                const component = editor.closest("qp-number-editor, qp-mask-editor, qp-datetime-edit, qp-selector, qp-drop-down");
-                const kind = component?.localName || (editor.isContentEditable ? "textarea" : editor.type);
+                const components = ["qp-number-editor", "qp-mask-editor", "qp-datetime-edit", "qp-selector", "qp-drop-down"];
+                // Composed editors can expose their type on the inline field and the input instead of a component tag.
+                const component = editor.closest(components.join(","))?.localName ||
+                    components.find(name => inline?.classList.contains(name + "-inline"));
+                const numeric = inline && editor.matches("input.qp-float, input.qp-integer");
+                const kind = component || (numeric ? "qp-number-editor" : editor.isContentEditable ? "textarea" : editor.type);
                 return {...answer, editor: kind, edit_point: point(editor)};
             }
             if (!options.observe_only) answer.cell_point = point(cell);

@@ -88,6 +88,7 @@ class Tab:
         self.site = None
         self.opener_id = None
         self.dialog = None
+        self.pending_dialog_reply = None
         self.active_filters = {}
         self.observed_dirty = None
         self.draft = None
