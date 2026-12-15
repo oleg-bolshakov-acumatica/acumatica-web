@@ -3,6 +3,8 @@ param(
     [Parameter(Mandatory)] [string] $Workspace,
     [Parameter(Mandatory)] [ValidateSet('claude', 'codex')] [string] $Client,
     [string] $SharedBackendConfig,
+    [switch] $Standalone,
+    [ValidateRange(1, 65535)] [int] $BackendPort,
     [switch] $Update,
     [switch] $ApplyDocs,
     [switch] $Force
@@ -98,14 +100,20 @@ if ([System.IO.File]::Exists($ledgerPath)) {
 foreach ($dest in $plan.Keys) { [void] (Get-ManagedPath $dest) }
 $localConfig = Get-WorkspacePath 'web-proxy/.local/config.json'
 $localFacade = Get-WorkspacePath 'web-proxy/.local/facade.json'
-$useShared = $PSBoundParameters.ContainsKey('SharedBackendConfig') -or [IO.File]::Exists($localFacade)
+$setShared = $PSBoundParameters.ContainsKey('SharedBackendConfig')
+$setPort = $PSBoundParameters.ContainsKey('BackendPort')
+if ($setShared -and $Standalone) { throw 'Choose either -SharedBackendConfig or -Standalone.' }
+$useShared = $setShared -or (-not $Standalone -and [IO.File]::Exists($localFacade))
+if ($setPort -and $useShared) { throw 'Set the port in the shared backend owner workspace.' }
 $facadeConfig = 'web-proxy/.local/config.json'
 if ($useShared) { $facadeConfig = 'web-proxy/.local/facade.json' }
-if ($PSBoundParameters.ContainsKey('SharedBackendConfig')) {
+if ($setShared) {
     $shared = (Get-Item -LiteralPath (Resolve-Path -LiteralPath $SharedBackendConfig).Path).FullName
     if (-not [IO.File]::Exists($shared) -or $shared -ieq $localFacade) { throw 'Supply the shared backend JSON file.' }
     $sharedSettings = Get-Content -LiteralPath $shared -Raw -Encoding UTF8 | ConvertFrom-Json
     if ($null -eq $sharedSettings.PSObject.Properties['token_file']) { throw 'The shared backend JSON must define token_file.' }
+    $sharedPointer = & python -c "import json, os, sys; print(json.dumps({'backend_config': os.path.relpath(sys.argv[1], sys.argv[2]).replace(os.sep, '/')}, indent=2))" $shared ([IO.Path]::GetDirectoryName($localFacade))
+    if ($LASTEXITCODE -ne 0) { throw 'Place the shared backend configuration on the same filesystem drive as the workspace.' }
 }
 elseif (-not $Update -and ([System.IO.Directory]::Exists((Join-Path $target 'web-mcp')) -or
         [System.IO.Directory]::Exists((Join-Path $target 'web-proxy')))) {
@@ -151,29 +159,40 @@ foreach ($dest in @($ledger.Keys)) {
     }
 }
 
-# Provision the local state the backend and the facade read: config and token. Nothing is started.
-# Existing files are never overwritten. Training logins and passwords are added by the operator.
-if ($PSBoundParameters.ContainsKey('SharedBackendConfig')) {
-    $pointer = (ConvertTo-Json -InputObject @{ backend_config = $shared }) + "`n"
+# Provision the configuration and local token without starting the backend.
+if ($setShared) {
+    $pointer = ($sharedPointer -join "`n") + "`n"
     if ((-not [IO.File]::Exists($localFacade) -or [IO.File]::ReadAllText($localFacade) -ne $pointer) -and
         $PSCmdlet.ShouldProcess('web-proxy/.local/facade.json', 'Set shared backend connection')) {
         Write-Text $localFacade $pointer
     }
     $report.Add('registered the local shared backend connection')
 }
-elseif (-not $useShared -and -not [System.IO.File]::Exists($localConfig)) {
-    if ($PSCmdlet.ShouldProcess('web-proxy/.local', 'Create config.json and backend.token')) {
-        $example = [System.IO.File]::ReadAllText((Join-Path $source 'examples\backend.config.json'))
-        $tokenPath = Get-WorkspacePath 'web-proxy/.local/backend.token'
-        if (-not [System.IO.File]::Exists($tokenPath)) {
-            $random = [byte[]]::new(32)
-            $generator = [System.Security.Cryptography.RandomNumberGenerator]::Create()
-            try { $generator.GetBytes($random) } finally { $generator.Dispose() }
-            Write-Text $tokenPath ([Convert]::ToBase64String($random).TrimEnd('=').Replace('+', '-').Replace('/', '_'))
+elseif (-not $useShared) {
+    $hasLocalConfig = [IO.File]::Exists($localConfig)
+    if ($setPort -or -not $hasLocalConfig) {
+        $configSource = if ($hasLocalConfig) { $localConfig } else { Join-Path $source 'examples\backend.config.json' }
+        $contents = [IO.File]::ReadAllText($configSource)
+        $settings = ConvertFrom-Json -InputObject $contents
+        $port = $settings.PSObject.Properties['port']
+        if ($setPort -and ($null -eq $port -or $port.Value -ne $BackendPort)) {
+            $settings | Add-Member -NotePropertyName port -NotePropertyValue $BackendPort -Force
+            $contents = (ConvertTo-Json -InputObject $settings -Depth 32) + "`n"
         }
-        Write-Text $localConfig $example
+        if ((-not $hasLocalConfig -or $contents -cne [IO.File]::ReadAllText($localConfig)) -and
+            $PSCmdlet.ShouldProcess('web-proxy/.local/config.json', 'Write standalone backend configuration')) {
+            Write-Text $localConfig $contents
+        }
+        if (-not $hasLocalConfig -and $settings.token_file -eq 'backend.token') {
+            $tokenPath = Get-WorkspacePath 'web-proxy/.local/backend.token'
+            if (-not [IO.File]::Exists($tokenPath) -and $PSCmdlet.ShouldProcess('web-proxy/.local/backend.token', 'Create local token')) {
+                $random = [byte[]]::new(32)
+                $generator = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+                try { $generator.GetBytes($random) } finally { $generator.Dispose() }
+                Write-Text $tokenPath ([Convert]::ToBase64String($random).TrimEnd('=').Replace('+', '-').Replace('/', '_'))
+            }
+        }
     }
-    $report.Add('created web-proxy/.local/config.json and backend.token')
 }
 
 # Registration: relative paths only. The client resolves them from the session directory.
@@ -289,19 +308,25 @@ if ($existing.Replace("`r`n", "`n") -ne $text.Replace("`r`n", "`n")) {
     $report.Add("registered in $($path.Substring($target.Length + 1))")
 }
 if ($Client -eq 'claude') { Set-ClaudeSiteApproval }
+if ($Standalone -and [IO.File]::Exists($localFacade) -and
+    $PSCmdlet.ShouldProcess('web-proxy/.local/facade.json', 'Remove shared backend descriptor')) {
+    [IO.File]::Delete($localFacade)
+}
 
 # .gitignore lines
 $ignorePath = Get-WorkspacePath '.gitignore'
 $ignore = ''
 if ([System.IO.File]::Exists($ignorePath)) { $ignore = [System.IO.File]::ReadAllText($ignorePath) }
-$missingIgnore = @($manifest.gitignore | Where-Object { ($ignore -split "`r?`n") -notcontains $_ })
+$localStateRules = @('/web-proxy/.local/*', '!/web-proxy/.local/config.json')
+$newIgnore = [regex]::Replace($ignore, '(?m)^/web-proxy/\.local/(?=\r?$)', ($localStateRules -join "`n"))
+$missingIgnore = @($manifest.gitignore | Where-Object { ($newIgnore -split "`r?`n") -notcontains $_ })
 if ($missingIgnore.Count -gt 0) {
-    if ($PSCmdlet.ShouldProcess('.gitignore', 'Add toolkit local state and cache exclusions')) {
-        $existing = $ignore.TrimEnd()
-        if ($existing) { $existing += "`n`n" }
-        Write-Text $ignorePath ($existing + "# Acumatica site toolkit local state.`n" + ($missingIgnore -join "`n") + "`n")
-    }
-    foreach ($line in $missingIgnore) { $report.Add("added $line to .gitignore") }
+    $newIgnore = $newIgnore.TrimEnd()
+    if ($newIgnore) { $newIgnore += "`n`n" }
+    $newIgnore += "# Acumatica site toolkit local state.`n" + ($missingIgnore -join "`n") + "`n"
+}
+if ($newIgnore -cne $ignore -and $PSCmdlet.ShouldProcess('.gitignore', 'Keep the portable backend configuration and ignore local state')) {
+    Write-Text $ignorePath $newIgnore
 }
 
 # Router, README, and workflow-skill snippets. Applied only on request.

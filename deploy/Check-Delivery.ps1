@@ -28,7 +28,11 @@ if ($text -match '(?s)acumatica-site-mcp.*?[A-Za-z]:\\\\') { Fail "$registration
 
 $ignore = ''
 if ([System.IO.File]::Exists((Join-Path $root '.gitignore'))) { $ignore = [System.IO.File]::ReadAllText((Join-Path $root '.gitignore')) }
-if ($ignore -notmatch '(?m)^/web-proxy/\.local/\s*$') { Fail '.gitignore lacks /web-proxy/.local/' }
+if ($ignore -notmatch '(?m)^/web-proxy/\.local/\*\s*$' -or
+    $ignore -notmatch '(?m)^!/web-proxy/\.local/config\.json\s*$' -or
+    $ignore -match '(?m)^/web-proxy/\.local/\s*$') {
+    Fail '.gitignore must allow web-proxy/.local/config.json and ignore the rest of the directory.'
+}
 
 # The only script that may start the backend is web-proxy\Start.ps1. Look for other launchers.
 $allowed = Join-Path $root 'web-proxy\Start.ps1'

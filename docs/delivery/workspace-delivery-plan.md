@@ -1,14 +1,16 @@
 # Plan: delivering the Acumatica Site toolkit to the engineering workspaces
 
-## Shared backend in 0.6.0
+## Standalone and shared installations
 
-When both workspaces use the same backend, run the installer for each client with `-SharedBackendConfig <path>` pointing to the configuration the backend owner uses. Use `-Update` for an existing delivery. The installer writes an ignored `web-proxy/.local/facade.json` descriptor containing the local path. Both project registrations use a relative descriptor path. The facade resolves the actual token path relative to the backend configuration, so the operator can keep one configuration and one token under the intended Windows account. The receiving workspace keeps its existing standalone configuration, if present. Subsequent installs retain the shared descriptor.
+The standalone backend and facade both use the tracked `web-proxy/.local/config.json`. The ACWL workspaces use separate ports, `8766` for `codex-acwl` and `8767` for `claude-acwl`. After a clean clone, `web-proxy/Start.ps1` generates a token in `web-proxy/.local/`. Git ignores the token, browser profile, password files, and optional shared descriptor. Use `-Update -Standalone -BackendPort <port>` to switch an existing workspace to its own backend. The installer preserves its other backend settings and any existing token.
+
+When workspaces on the same drive use one backend, run the installer for each client with `-SharedBackendConfig <path>` pointing to the configuration the backend owner uses. Use `-Update` for an existing delivery. The installer writes a relative backend configuration path in ignored `web-proxy/.local/facade.json`. The facade resolves the token path relative to the backend configuration. The receiving workspace keeps its standalone configuration, if present. Subsequent installs retain the shared descriptor unless `-Standalone` is supplied.
 
 The operator starts the backend once from its owning installation. Use `web-mcp/scripts/Check-WebMcp.ps1` for offline discovery and `web-mcp/scripts/Check-WebMcp.ps1 -Invoke` for an authenticated request from each workspace. The process-level test installs both client registrations, starts one local test backend, and verifies that the same facade processes invoke it after offline discovery. Exercise both actual clients in their normal sandboxes for live acceptance.
 
 The delivery ledger hashes the text files with normalized line endings. Updates and delivery checks also accept equivalent hashes from earlier ledgers. A clean checkout can therefore update across Git line-ending settings while content edits still count as drift. Keep runtime Python bytecode in the ignored cache directories.
 
-Target workspaces: `claude-acwl` (Claude Code) and `codex-acwl` (Codex). The procedure is written to be universal, so any later workspace with the same layout can use it. This is a plan. Nothing in it has been applied to a workspace yet.
+The sections below record the original delivery plan and pilot history.
 
 ## 1. Goals and constraints
 

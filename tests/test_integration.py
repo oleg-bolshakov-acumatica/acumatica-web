@@ -210,6 +210,10 @@ class ProcessTests(unittest.TestCase):
                 registries = json.loads((workspace / ".mcp.json").read_text())["mcpServers"]
             registration = registries["acumatica-site-mcp"]
             self.assertIn("web-proxy/.local/facade.json", registration["args"])
+            descriptor = workspace / "web-proxy/.local/facade.json"
+            target = Path(json.loads(descriptor.read_text())["backend_config"])
+            self.assertFalse(target.is_absolute())
+            self.assertEqual((descriptor.parent / target).resolve(), self.config_path.resolve())
             self.assertFalse((workspace / "web-proxy/.local/backend.token").exists())
             facade = self.facade(cwd=workspace, registration=registration)
             if client == "claude":

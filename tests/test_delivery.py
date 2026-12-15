@@ -80,11 +80,33 @@ class DeliveryTests(unittest.TestCase):
                 self.assertEqual(server["enabled_tools"], list(TOOLS))
             self.assertNotRegex(text, r"[A-Za-z]:\\\\")
             self.assertIn("web-proxy/.local/config.json", text)
-            self.assertIn("/web-proxy/.local/", (base / ".gitignore").read_text())
+            self.assertIn("/web-proxy/.local/*\n!/web-proxy/.local/config.json\n", (base / ".gitignore").read_text())
             self.assertIn("/.session-notes/web-mcp/", (base / ".gitignore").read_text())
             local = base / "web-proxy" / ".local"
             self.assertEqual(sorted(path.name for path in local.iterdir()), ["backend.token", "config.json"])
             self.assertEqual(json.loads((local / "config.json").read_text())["training_profiles"], {})
+
+    def test_existing_workspace_can_switch_to_a_portable_standalone_config(self):
+        base = self.workspace("codex")
+        self.install(base, "codex")
+        local = base / "web-proxy" / ".local"
+        config_path = local / "config.json"
+        token_path = local / "backend.token"
+        descriptor = local / "facade.json"
+        original = json.loads(config_path.read_text())
+        token = token_path.read_bytes()
+        self.install(base, "codex", "-Update", "-SharedBackendConfig", config_path)
+        self.assertEqual(json.loads(descriptor.read_text()), {"backend_config": "config.json"})
+        (base / ".gitignore").write_text("/code/\n/web-proxy/.local/\n")
+        self.install(base, "codex", "-Update", "-Standalone", "-BackendPort", "8767")
+        registration = tomllib.loads((base / ".codex/config.toml").read_text())["mcp_servers"]["acumatica-site-mcp"]
+        self.assertIn("web-proxy/.local/config.json", registration["args"])
+        self.assertFalse(descriptor.exists())
+        self.assertEqual(json.loads(config_path.read_text()), dict(original, port=8767))
+        self.assertEqual(token_path.read_bytes(), token)
+        self.assertNotIn("/web-proxy/.local/", (base / ".gitignore").read_text().splitlines())
+        self.install(base, "codex", "-Update")
+        self.assertEqual(json.loads(config_path.read_text())["port"], 8767)
 
     def test_local_edit_is_kept_and_reported(self):
         base = self.workspace("claude")

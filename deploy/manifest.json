@@ -71,7 +71,8 @@
     }
   ],
   "gitignore": [
-    "/web-proxy/.local/",
+    "/web-proxy/.local/*",
+    "!/web-proxy/.local/config.json",
     "/web-mcp/**/__pycache__/",
     "/web-proxy/**/__pycache__/",
     "/.session-notes/web-mcp/"
