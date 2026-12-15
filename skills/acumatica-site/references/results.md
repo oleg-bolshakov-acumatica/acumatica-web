@@ -17,10 +17,12 @@ Every tool result carries a `state` or an `error.code`, and an `outcome` (`not_a
 | `manual_dialog`, `dialog_open` | A dialog is waiting | Read `dialog_detail` (message and buttons). Answer with `invoke_action(scope="dialog", command=<button>)` only when the choice follows from the task. Otherwise ask the user. |
 | `validation_failed` | Acumatica reported a field or form error | Read `validation`. Fix the value or report it. Do not save. |
 | `ambiguous_control`, `ambiguous_lookup_key` | Several controls or rows match | Narrow with `view`, `container`, an exact technical name, or another key part. |
-| `control_unavailable` | The control is hidden, disabled, or covered | Read `inspect_screen(target.kind="actions")` or the field. Check state and rights. Retry once after a rerender. |
+| `control_unavailable` | The control is missing, disabled, or covered | Check `obstruction` and `availability` when supplied. Read the same scope with `read_visible` or `diagnose_screen`. |
+| `popup_close_unconfirmed` | A popup dismissal was dispatched without a verified close | Reread overlays in the same scope before attempting another command. |
 | `action_not_supported`, `action_restricted` | The tool or operator policy does not allow it | Stop and report. Do not use another channel. |
 | `record_context_changed`, `screen_changed` | The record, company, branch, or screen differs from the reference | Inspect again and confirm the intended record. |
 | `record_settling`, `record_settling: true` | A keyed screen is visible while its record or draft is still unresolved | Keep the tab. Wait for the intended key or open a draft when the screen is ready. Inspect again before writing. |
+| `record_opened`, `record_navigation_unconfirmed` | Key entry or a lookup opened a verified record, or its destination is still unproven | Use the returned `record_ref` once available. Inspect the same tab before starting another write. |
 | `action_dispatched`, `action_unconfirmed`, `save_unconfirmed`, `edit_unconfirmed`, `expectation_not_observed` | The dispatch may have reached the application and the result is unknown | Read the record, field, or status. Reconcile the first attempt before another write. |
 | `field_focus_unconfirmed` | The verified editor did not retain focus before text input | Inspect the same record and editor, then obtain a fresh reference for another attempt. |
 | `edit_misdirected` | A different record key was observed after an edit | Verify the record and resolve the unexpected change before editing or saving. |
@@ -34,7 +36,7 @@ Every tool result carries a `state` or an `error.code`, and an `outcome` (`not_a
 | `contract_mismatch` | The MCP server and the backend publish different tools | Reconnect the MCP server (`/mcp` in Claude Code) or restart the agent, then retry. |
 | `met`, `not_met` | A `wait_for` condition was reached, or the timeout ended | On `not_met`, read the `screen` summary. Do not assume the change happened. |
 | `truncated` with `response_budget` | The result was cut to `max_bytes` | Narrow the target, lower the limit, or select fewer columns. |
-| `form: "blank"` | A keyed form shows no record | Call `new_record`, or open a record. |
+| `form: "blank"` | A keyed form shows no record | Use the rendered key lookup or record navigation, or call `new_record`. |
 | `lookup_key_not_found`, `lookup_key_unconfirmed` | The selector search did not prove the key | Use `open_lookup` to see rendered keys, or the selector's own search. Check coverage before concluding absence. |
 | `backend_unavailable`, `backend_timeout` with `not_applied` | The request failed before dispatch | Ask the user to run the backend start script if it is stopped. Once the connection returns, verify the original context and retry the call. |
 | `backend_unavailable`, `backend_timeout`, `timeout` or `cancelled` with `unknown` | A dispatched call may have reached Acumatica | After reconnecting, read the original record and operation status. Use Trace if needed. Retry a changing operation only when the evidence establishes that it did not take effect. |

@@ -5,7 +5,7 @@ import unittest
 from acumatica_contract import CATALOG, OperationError, validate_arguments
 from acumatica_mcp.backend import BackendClient
 from acumatica_proxy.browser import Browser
-from acumatica_proxy.budget import fit
+from acumatica_proxy.response_size import fit
 from acumatica_proxy.evidence import Evidence
 from acumatica_proxy.grid import Grid
 from acumatica_proxy.modern import Modern, changed_fields, grid_changes

@@ -47,6 +47,116 @@ class ActionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["pending_client_work"]["recent_command_dispatch"], {"command": "Apply", "click": "sent"})
         self.tab.click.assert_awaited_once()
 
+    async def test_action_returns_only_children_opened_from_its_own_tab(self):
+        self.ui.snapshot = AsyncMock(return_value=self.before)
+        url = BASE + "Main?ScreenId=AA200000"
+        def opened(_):
+            for target, opener, address in (("matching", self.tab.target_id, url),
+                                            ("unrelated", "another-tab", url),
+                                            ("external", self.tab.target_id, "https://unrelated.test/")):
+                self.browser.event(None, "Target.targetCreated", {"targetInfo": {"targetId": target, "type": "page",
+                                                                                  "openerId": opener, "url": address}})
+
+        self.tab.click.side_effect = opened
+        result = await self.ui.invoke_action(self.tab.id, "AA100000", "Apply", screen_ref=self.ref)
+        self.assertEqual(result["navigation"], "child_observed")
+        self.assertEqual(result["opened_tabs"], [{"tab_id": self.browser.tab("matching").id, "state": "loading"}])
+
+    async def test_pending_field_expectation_includes_observed_operation(self):
+        active = {**self.before, "processing_visible": True}
+        self.ui.snapshot = AsyncMock(side_effect=[self.before, active])
+        before = {"observation_id": "previous", "observations": []}
+        after = {"observation_id": "running", "observations": [{"status": "in_progress"}]}
+        self.ui.action_operation = AsyncMock(side_effect=[before, after])
+        result = await self.ui.invoke_action(self.tab.id, "AA100000", "Apply", screen_ref=self.ref,
+                                             expect={"field": "Status", "value": "Closed"})
+        self.assertEqual(result["state"], "expectation_not_observed")
+        self.assertEqual(result["operation"]["observation_id"], "running")
+        self.tab.click.assert_awaited_once()
+
+    async def test_popup_dismissal_checks_the_reference_and_uses_one_escape(self):
+        screen = {**self.before, "overlays": [{"ref": "owned", "dismissible": True}]}
+        self.ui.snapshot = AsyncMock(return_value=screen)
+        self.ui.read = AsyncMock(side_effect=[{"state": "ready", "popup": True, "escape": True},
+                                              {"state": "ready", "popup": False}])
+        self.tab.key = AsyncMock()
+        with self.assertRaises(OperationError) as error:
+            await self.ui.press_control(self.tab.id, "AA100000", "other", role="popup", screen_ref=self.ref)
+        self.assertEqual(error.exception.details["code"], "popup_unavailable")
+        result = await self.ui.press_control(self.tab.id, "AA100000", "owned", role="popup", screen_ref=self.ref)
+        self.assertEqual(result["state"], "popup_closed")
+        self.tab.key.assert_awaited_once_with("Escape")
+
+    async def test_dialog_close_keeps_revealed_parent_validation_separate(self):
+        screen_ref = {**self.ref, "dialog_ref": "dialog-a"}
+        start = {**self.before, "dialog": "Options", "dialog_ref": "dialog-a", "ref": screen_ref}
+        background_error = {"field": "Header", "message": "Existing validation"}
+        closed = {**self.before, "errors": [background_error]}
+        self.ui.snapshot = AsyncMock(side_effect=[start, closed])
+        self.ui.read = AsyncMock(return_value={"state": "ready", "dialog": "Options", "dialog_result": "cancel",
+                                              "point": {"x": 1, "y": 2},
+                                              "action": {"name": "Cancel", "scope": "dialog", "aliases": []}})
+        result = await self.ui.invoke_action(self.tab.id, "AA100000", "Cancel", scope="dialog", screen_ref=screen_ref)
+        self.assertEqual(result["state"], "observed_transition")
+        self.assertEqual(result["resulting_scope_validation"]["errors"], [background_error])
+
+    async def test_dirty_draft_cannot_be_adopted_or_discarded_with_a_different_reference(self):
+        current = {**self.ref, "key": {"Doc.Ref": "<NEW>"}}
+        self.ui.snapshot = AsyncMock(return_value={**self.before, "tab_id": self.tab.id, "dirty": True, "new_record": True,
+                                                  "record_ref": current})
+        result = await self.ui.new_record(self.tab.id)
+        self.assertEqual(result["state"], "unsaved_changes")
+        self.tab.command = AsyncMock()
+        with self.assertRaises(OperationError) as error:
+            await self.ui.open_screen(self.tab.id, "AA100000", refresh=True, discard_changes=True,
+                                      record_ref={**current, "key": {"Doc.Ref": "OTHER"}})
+        self.assertEqual(error.exception.details["code"], "record_context_changed")
+        self.tab.command.assert_not_awaited()
+
+    async def test_explicit_discard_accepts_its_own_beforeunload(self):
+        cleared = asyncio.Event()
+
+        async def chrome(method, params=None):
+            if method == "Page.reload":
+                self.tab.dialog = "beforeunload"
+                self.tab.notify_lifecycle()
+                await cleared.wait()
+            else:
+                self.assertEqual(method, "Page.handleJavaScriptDialog")
+                self.assertEqual(params, {"accept": True})
+                self.tab.dialog = None
+                cleared.set()
+
+        self.tab.command = AsyncMock(side_effect=chrome)
+        self.assertTrue(await self.ui.reload_discard(self.tab, self.tab.navigation_epoch))
+        self.assertEqual([call.args[0] for call in self.tab.command.await_args_list],
+                         ["Page.reload", "Page.handleJavaScriptDialog"])
+
+    async def test_explicit_discard_waits_for_chrome_to_close_accepted_dialog(self):
+        current = {**self.ref, "key": {"Doc.Ref": "<NEW>"}}
+        after = {**self.before, "tab_id": self.tab.id, "busy": False}
+        self.ui.snapshot = AsyncMock(side_effect=[{**after, "record_ref": current, "dirty": True}, after])
+        self.ui.read = AsyncMock(return_value=after)
+
+        def finish_reload():
+            self.tab.dialog = None
+            self.tab.navigation_epoch += 1
+
+        async def chrome(method, params=None):
+            if method == "Page.reload":
+                self.tab.dialog = "beforeunload"
+                self.tab.notify_lifecycle()
+            else:
+                self.assertEqual((method, params), ("Page.handleJavaScriptDialog", {"accept": True}))
+                asyncio.get_running_loop().call_later(0.01, finish_reload)
+
+        self.tab.command = AsyncMock(side_effect=chrome)
+        result = await self.ui.open_screen(self.tab.id, "AA100000", refresh=True,
+                                           discard_changes=True, record_ref=current)
+        self.assertEqual((result["state"], result["discarded_changes"]), ("ready", True))
+        self.assertEqual([call.args[0] for call in self.tab.command.await_args_list],
+                         ["Page.reload", "Page.handleJavaScriptDialog"])
+
     async def test_only_the_same_context_confirms_the_observed_change(self):
         after = {**self.before, "fields": [{**self.before["fields"][0], "value": "Closed"}]}
         self.assertEqual((await self.invoke(after))["state"], "confirmed")
@@ -125,6 +235,65 @@ class ActionTests(unittest.IsolatedAsyncioTestCase):
 
 
 class FieldFocusTests(unittest.IsolatedAsyncioTestCase):
+    async def test_deferred_choice_commits_in_its_own_control_before_waiting_for_close(self):
+        ui = Modern(None, SimpleNamespace(data={}))
+        tab = SimpleNamespace(click=AsyncMock(), key=AsyncMock())
+        ready = {"state": "ready", "control_ref": "condition"}
+        opener, option = {"x": 1, "y": 2}, {"x": 3, "y": 4}
+        observe = AsyncMock(side_effect=[
+            {**ready, "opener": opener},
+            {**ready, "open": True, "anchors": 1, "point": option, "display": "Is Greater Than"},
+            {**ready, "open": True, "selected": True, "focused": True, "shown": "Is Between"},
+            {**ready, "open": True, "selected": True, "focused": True, "shown": "Is Greater Than"},
+            {**ready, "selected": True, "committed": True},
+            {**ready, "selected": True, "shown": "Is Greater Than"},
+        ])
+        result, unchanged = await ui.choose_option(tab, observe, "filter_operator_unavailable",
+                                                    allow_dialog=True, commit=True)
+        self.assertEqual(result["shown"], "Is Greater Than")
+        self.assertFalse(unchanged)
+        self.assertEqual([call.args for call in observe.await_args_list], [(), (), (), (), ("condition",), ()])
+        self.assertEqual([call.args for call in tab.click.await_args_list], [(opener,), (option,)])
+        tab.key.assert_not_awaited()
+
+    async def test_stable_blank_form_exposes_ref_for_key_navigation_only(self):
+        ui = Modern(None, SimpleNamespace(data={}))
+        tab = Browser(None, True).tab("page")
+        key = {"name": "Ref", "view": "Doc", "container": "Header", "label": "Reference",
+               "role": "text", "value": ""}
+        ui.read = AsyncMock(return_value={"state": "ready", "screen_id": "AA100000", "context": CONTEXT,
+                                          "record": {}, "key_fields": ["Doc.Ref"], "blank_candidate": True,
+                                          "fields": [key]})
+        observed = await ui.snapshot(tab, BASE)
+        self.assertEqual(observed["form"], "blank")
+        self.assertIsNone(observed["record_ref"])
+        self.assertEqual(ui.guard_reference(tab, BASE, observed, observed["ref"],
+                                            for_write=True, allow_blank=True)["expectedKey"], None)
+        with self.assertRaises(OperationError) as error:
+            ui.guard_reference(tab, BASE, observed, observed["ref"], for_write=True)
+        self.assertEqual(error.exception.details["code"], "record_settling")
+
+    async def test_undelivered_text_cannot_report_updated_from_display_alone(self):
+        ui = Modern(None, SimpleNamespace(data={}))
+        tab = Browser(None, True).tab("page")
+        tab.key = AsyncMock()
+        tab.observe_network = AsyncMock()
+        ui.tab = lambda _: tab
+        ui.current_base = AsyncMock(return_value=BASE)
+        field = {"name": "Date", "view": "Doc", "container": "Header", "label": "Date", "role": "text",
+                 "value": "12/14/2026"}
+        screen = {"state": "ready", "screen_id": "AA100000", "context": CONTEXT, "fields": [field],
+                  "errors": [], "busy": False, "record_ref": None}
+        after = {**screen, "fields": [{**field, "value": "12/15/2026"}]}
+        ui.snapshot = AsyncMock(side_effect=[screen, after, after, after, after])
+        ui.field_target = AsyncMock(return_value={**field, "state": "ready", "editor": "text",
+                                                 "point": {"x": 1, "y": 2}})
+        ui.guarded_text = AsyncMock(return_value=False)
+        result = await ui.set_field(tab.id, field, "12/15/2026")
+        self.assertEqual((result["state"], result["outcome"]), ("edit_unconfirmed", "unknown"))
+        self.assertTrue(ui.guarded_text.await_args.kwargs["commit"])
+        tab.key.assert_not_awaited()
+
     async def test_focus_reset_after_select_all_prevents_native_input(self):
         ui = Modern(None, SimpleNamespace(data={}))
         point = {"x": 1, "y": 2}
@@ -164,8 +333,64 @@ class FieldFocusTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["changed_fields"][0]["name"], "Ref")
         ui.snapshot.assert_awaited_once()
 
+    async def test_mask_decoration_does_not_change_canonical_draft_identity(self):
+        ui = Modern(None, SimpleNamespace(data={}))
+        key = {"name": "Ref", "view": "Doc", "container": "Header", "label": "Reference",
+               "role": "text", "value": "<NEW>_____"}
+        template = {**key, "name": "Template", "label": "Template", "value": ""}
+        before = {"state": "ready", "screen_id": "AA100000", "context": CONTEXT, "key_fields": ["Doc.Ref"],
+                  "record": {"Doc.Ref": "<NEW>"}, "fields": [key, template], "errors": [], "busy": False}
+        after = {**before, "fields": [{**key, "value": "<NEW>"}, {**template, "value": "STANDARD"}]}
+        ui.snapshot = AsyncMock(return_value=after)
+        result = await ui.finish_edit(SimpleNamespace(id="t", network=set()), BASE, before, template,
+                                      "STANDARD", watch_key=True)
+        self.assertEqual(result["state"], "updated")
+
 
 class GridTests(unittest.IsolatedAsyncioTestCase):
+    async def test_applied_filter_waits_for_its_own_dialog_to_close(self):
+        tab = SimpleNamespace(id="t", lock=asyncio.Lock(), network=set(), active_filters={}, observe_network=AsyncMock())
+        ui = Modern(None, SimpleNamespace(data={}))
+        ui.tab = lambda _: tab
+        grid = Grid(ui)
+        grid.observed = AsyncMock(return_value=(BASE, {}, {}))
+        grid.apply_column_filter = AsyncMock(return_value=("Amount", "column-filter"))
+        empty = {"state": "ready", "rows": [], "total": 0, "empty": True}
+        grid.read_once = AsyncMock(return_value={**empty, "columns": [{"name": "Amount", "filtered": False}]})
+        applied = {**empty, "columns": [{"name": "Amount", "filtered": True, "filter_value": "100"}]}
+        ref = {"screen_id": "AA100000", "name": "Grid", "view": "", "container": ""}
+        condition = {"column": "Amount", "operator": "greater_than", "value": "100"}
+        ui.read = AsyncMock(side_effect=[
+            {"state": "manual_dialog", "dialog_ref": "column-filter"}, applied, applied,
+        ])
+        result = await grid.filter_grid(tab.id, ref, condition)
+        self.assertEqual((result["state"], result["current_filter"][0]["operator"]), ("filtered", "greater_than"))
+        self.assertEqual(ui.read.await_count, 3)
+
+        other_dialog = {"state": "manual_dialog", "dialog_ref": "confirmation"}
+        ui.read = AsyncMock(return_value=other_dialog)
+        self.assertEqual(await grid.filter_grid(tab.id, ref, condition), other_dialog)
+        ui.read.assert_awaited_once()
+
+    async def test_short_grid_at_scroll_end_needs_no_browser_input(self):
+        ui = SimpleNamespace(read=AsyncMock(), wait=AsyncMock())
+        tab = SimpleNamespace(scroll=AsyncMock(), click=AsyncMock())
+        data = {"scroll": {"ref": "viewport", "end": True}, "virtual": True,
+                "remaining_rendered": False, "next_page": None}
+        self.assertIsNone(await Grid(ui).advance(tab, BASE, {}, {}, data, 25))
+        ui.read.assert_not_awaited()
+        tab.scroll.assert_not_awaited()
+
+    async def test_virtual_scroll_without_progress_stops_after_one_step(self):
+        ui = SimpleNamespace(read=AsyncMock(return_value={"state": "ready", "moved": False}),
+                             require_ready=Modern.require_ready)
+        data = {"scroll": {"ref": "viewport", "start": 10, "end": False}, "virtual": True,
+                "remaining_rendered": False, "next_page": None}
+        result = await Grid(ui).advance(SimpleNamespace(), BASE, {}, {}, data, 25)
+        self.assertEqual(result["stop_reason"], "scroll_no_progress")
+        self.assertEqual(ui.read.await_args.kwargs["scroll_ref"], "viewport")
+        ui.read.assert_awaited_once()
+
     async def test_paged_read_keeps_rows_with_reused_indexes(self):
         tab = SimpleNamespace(id="t", lock=asyncio.Lock(), active_filters={})
         grid = Grid(SimpleNamespace(tab=lambda _: tab))

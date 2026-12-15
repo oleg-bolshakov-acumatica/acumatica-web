@@ -10,7 +10,8 @@
     };
     const all = (scope, selector) => Array.from(scope.querySelectorAll(selector)).filter(visible);
     const disabled = (el) => !el || Boolean(el.disabled || el.readOnly ||
-        el.closest('[disabled], [readonly], [aria-disabled="true"], .qp-selector-readonly') ||
+        el.closest('[disabled], [aria-disabled="true"]') ||
+        (!el.matches(".qp-selector-link-text, a[href]") && el.closest("[readonly], .qp-selector-readonly")) ||
         el.matches(".disabled") || el.querySelector(":scope > .qp-tool-bar-button.disabled"));
     const inside = (url) => url.origin === root.origin &&
         (url.pathname === root.pathname.slice(0, -1) || url.pathname.startsWith(root.pathname));
@@ -31,8 +32,14 @@
     if (options.want === "text_guard_status") {
         const guard = globalThis.acumaticaMcpTextGuard;
         if (!guard || guard.token !== options.token) return {state: "focus_guard_unavailable"};
-        const result = {state: "observed", delivered: guard.delivered, blocked: guard.blocked, focused: ownsFocus(guard.editor)};
+        const delivered = guard.delivered || guard.masked && guard.keypress && guard.editor.value !== guard.initial;
+        const focused = ownsFocus(guard.editor);
+        const result = {state: "observed", delivered, blocked: guard.blocked, focused};
         guard.close();
+        if (options.commit && delivered && !result.blocked && focused) {
+            guard.editor.blur();
+            result.committed = !ownsFocus(guard.editor);
+        }
         return result;
     }
     for (let i = 0; i < docs.length && docs.length < 8; i++) {
@@ -71,7 +78,6 @@
     const modalStack = docs.flatMap(doc => all(doc, dialogs));
     const modal = modalStack.at(-1);
     const doc = modal?.ownerDocument || [...docs].reverse().find(item => item.querySelector(markers)) || document;
-    const scope = modal || doc;
     const modern = docs.some(item => item.querySelector("qp-field, qp-grid, qp-fieldset, qp-screen, .qp-tool-bar"));
     const classic = !modern && docs.some(item => item.querySelector(
         'form[action*="/Pages/" i] input[name="__VIEWSTATE"], .GridMain, [id*="phG_GRID"]'
@@ -88,6 +94,12 @@
         }
         return null;
     })();
+    const roots = all(doc, "qp-screen, [data-screen-root]").filter(el => el.querySelector(markers) &&
+        !el.parentElement?.closest("qp-screen, [data-screen-root]"));
+    const scopedRoot = choose(roots.filter(el => el.matches('[data-active="true"], [aria-current="true"]'))) ||
+        choose(roots.filter(el => [el.getAttribute("data-screen-id"), el.getAttribute("screen-id")].includes(topScreen))) ||
+        choose(roots);
+    const scope = modal || scopedRoot || doc;
 
     const context = inspectContext(document, options.context).context;
     const frameContext = doc === document ? context : inspectContext(doc, options.context).context;
@@ -99,6 +111,19 @@
     const sectionOwner = el => {
         const panel = el.closest('[role="tabpanel"], qp-tab');
         return panel ? trim(panel.id || panel.getAttribute("aria-labelledby") || label(panel)) || "panel" : null;
+    };
+    const sectionCaption = el => {
+        const panel = el.closest('[role="tabpanel"], qp-tab');
+        if (!panel) return null;
+        const heading = panel.ownerDocument.getElementById(panel.getAttribute("aria-labelledby") || "");
+        return label(heading) || panel.getAttribute("caption") || label(panel) || null;
+    };
+    const matchesSection = (el, name) => {
+        const panel = el.closest('[role="tabpanel"], qp-tab');
+        if (!panel) return false;
+        const heading = panel.ownerDocument.getElementById(panel.getAttribute("aria-labelledby") || "");
+        return [sectionOwner(el), panel.getAttribute("caption"), heading?.getAttribute("tabid"), label(heading), label(panel)]
+            .some(value => value && eq(value, name));
     };
     const gridsWithin = (where) => all(where, gridSelector).filter(
         el => !el.parentElement?.closest(gridSelector)
@@ -161,6 +186,7 @@
                 picker.querySelector(".drop-down__display-text")?.value)};
     };
     const editorKind = (host, editor, lookup) => {
+        if (editor?.closest(".qp-datetime__editor")) return "date_time";
         const component = host.matches(editorComponents) ? host : host.querySelector(editorComponents);
         const kind = component ? editorKinds[component.localName] : null;
         if (kind && kind !== "text") return kind;
@@ -193,12 +219,17 @@
                 : display?.textContent;
             const picker = choicePicker(host);
             const choiceCaption = picker && picker.tagName !== "SELECT" ? choiceValue(picker).caption : null;
+            const explicitKey = host.getAttribute("data-selected-key") ?? editor?.getAttribute("data-selected-key");
+            const selectorLink = display?.closest(".qp-selector-link");
+            const selectedKey = explicitKey ?? (visible(display) && selectorLink?.querySelector(".qp-selector-link-desc")
+                && display !== selectorLink ? selectorText : null);
             const value = editor?.type === "checkbox" || editor?.type === "radio" ? editor.checked :
                 trim(host.getAttribute("data-selected-key") ?? (choiceCaption || null) ?? editor?.value ?? editor?.textContent ??
                     display?.getAttribute("data-field-value") ?? selectorText, 1024);
             // An empty masked editor renders its placeholder (for example "__/__/____"). Report it as empty.
             const shown = typeof value === "string" && /^[_\/:.\-\s]*_[_\/:.\-\s]*$/.test(value) ? "" : value;
-            data.push({host, editor, lookup, identity, value: shown});
+            data.push({host, editor, lookup, identity, value: shown,
+                selectedKey: typeof selectedKey === "string" ? trim(selectedKey, 1024) : null});
         }
         return data;
     };
@@ -244,7 +275,8 @@
             const host = editor.closest("qp-field, [data-field]") || editor;
             const identity = {...fieldIdentity(host, editor, "textbox"), label: label(host) || label(editor)};
             return {host, editor, identity, value: trim(choiceValue(choicePicker(host)).caption ||
-                (editor.value ?? editor.textContent), 1024)};
+                (editor.value ?? editor.textContent), 1024),
+                selectedKey: fields.find(field => field.editor === editor)?.selectedKey};
         }).filter(item => identityMatch(item.identity, ref));
 
     const actions = (where) => all(where, '[data-cmd], [data-action], qp-tool-bar [role="command"], .top-bar-cont button, [role="toolbar"] button')
@@ -263,7 +295,8 @@
     const pending = modal && (modal.matches('[data-unsaved-changes]') ||
         /unsaved|save changes|discard changes/i.test(dialogLabel + " " + trim(modal.innerText, 500)));
     const login = docs.some(page => page.querySelector('input[type="password"][id$="txtPass"]'));
-    const initialized = modern && Boolean(fields.length || gridOwners.length || buttons.length || modal);
+    const initialized = modern && Boolean(fields.length || gridOwners.length || modal ||
+        all(scope, '[data-screen-ready="true"]').length);
     const state = pending ? "unsaved_changes" : login ? "login_required" : classic ? "unsupported_ui" :
         all(doc, '[data-access-denied], .screen-access-denied').length ? "access_denied" :
             initialized ? "ready" : "screen_loading";
@@ -311,9 +344,11 @@
             eq(item.identity.view + "." + item.identity.name, key));
         if (keys.length === 1 && typeof keys[0].value === "string" && keys[0].value) {
             const item = keys[0];
-            if (automaticRecordKey(item.value)) record[key] = "<NEW>";
+            const keyValue = item.selectedKey ?? item.value;
+            if (automaticRecordKey(keyValue)) record[key] = "<NEW>";
             // A selector in edit mode can show unfilled mask positions while binding its record.
-            else if (!(/_+$/.test(item.value) && item.editor?.closest(".qp-selector.edit-mode"))) record[key] = item.value;
+            else if (keyValue && !(item.selectedKey === null && /_+$/.test(keyValue) &&
+                     item.editor?.closest(".qp-selector.edit-mode"))) record[key] = keyValue;
         }
     }
     const newRecord = (!modal && all(doc, '[data-record-state="new"], [data-new-record="true"]').length > 0) ||
@@ -324,26 +359,44 @@
             eq(entry.identity.view + "." + entry.identity.name, key)));
         return item && !item.value && !disabled(item.editor || item.lookup);
     });
+    const route = [doc, document].map(page => new URL(page.URL));
+    const addressedRecord = route.some(url => [...url.searchParams.keys()].some(param =>
+        keyFields.some(key => eq(key, param) || eq(key.split(".").at(-1), param))));
+    const blankCandidate = blankKeyEditors && !busy && !newRecord && !addressedRecord && !dirtyMarkers.length &&
+        buttons.some(item => item.scope === "form" && ["first", "last", "next", "previous"].includes(item.name.toLowerCase()));
 
-    const point = (el, scroll = true) => {
-        if (!visible(el)) return null;
+    const describeCover = el => el && {tag: el.localName, id: trim(redact(el.id), 96),
+        classes: trim(redact(el.getAttribute("class")), 120)};
+    const hitTest = (el, scroll = true, checkEdges = false) => {
+        if (!visible(el)) return {point: null};
         if (scroll) el.scrollIntoView({block: "nearest", inline: "nearest", behavior: "instant"});
         const rect = el.getBoundingClientRect();
-        let x = rect.x + rect.width / 2, y = rect.y + rect.height / 2;
-        let hit = el, page = el.ownerDocument;
-        while (true) {
-            if (!hit.contains(page.elementFromPoint(x, y))) return null;
-            if (page === document) return {x, y};
-            const frame = page.defaultView.frameElement;
-            if (!frame) return null;
-            const frameRect = frame.getBoundingClientRect();
-            x += frameRect.x + frame.clientLeft;
-            y += frameRect.y + frame.clientTop;
-            hit = frame;
-            page = frame.ownerDocument;
+        const samples = checkEdges ? [[0.5, 0.5], [0.2, 0.5], [0.8, 0.5], [0.5, 0.2], [0.5, 0.8]] : [[0.5, 0.5]];
+        let obstruction;
+        for (const [horizontal, vertical] of samples) {
+            let x = rect.x + rect.width * horizontal, y = rect.y + rect.height * vertical;
+            let hit = el, page = el.ownerDocument;
+            while (true) {
+                const cover = page.elementFromPoint(x, y);
+                if (!hit.contains(cover)) {
+                    obstruction ??= describeCover(cover);
+                    break;
+                }
+                if (page === document) return {point: {x, y}};
+                const frame = page.defaultView.frameElement;
+                if (!frame) break;
+                const frameRect = frame.getBoundingClientRect();
+                x += frameRect.x + frame.clientLeft;
+                y += frameRect.y + frame.clientTop;
+                hit = frame;
+                page = frame.ownerDocument;
+            }
         }
+        return {point: null, ...(obstruction ? {obstruction} : {})};
     };
-    const locate = (el, detail = {}) => ({point: disabled(el) ? null : point(el), ...detail});
+    const point = (el, scroll = true) => hitTest(el, scroll).point;
+    const locate = (el, detail = {}) => ({...(disabled(el) ? {point: null} : hitTest(el)),
+        availability: !el ? "missing" : disabled(el) ? "disabled" : "rendered", ...detail});
     const choiceState = (picker, requested, captions = []) => {
         if (!picker || picker.closest(".ReadOnly") || disabled(picker)) return {};
         const native = picker.tagName === "SELECT";
@@ -354,6 +407,10 @@
         const focused = ownsFocus(picker, true);
         const selected = matches(current.value, current.caption);
         const shown = native ? current.value : current.caption;
+        if (options.choice_commit === control_ref && focused && selected) {
+            picker.getRootNode().activeElement.blur();
+            return {control_ref, selected, shown, committed: !ownsFocus(picker, true)};
+        }
         if (native) {
             const choices = Array.from(picker.options).filter(el => !el.disabled && !el.hidden &&
                 !el.closest("optgroup[disabled]"));
@@ -371,11 +428,26 @@
             label(el) || el.innerText);
         const found = choices.filter(el => matches(el.getAttribute("data-value"), caption(el)));
         const option = choose(found);
+        const component = picker.closest("qp-drop-down");
+        // The Modern UI queues tooltip suppression after rendering the list. Closing it before then can throw.
+        const tracksTooltip = component && pane.matches(".drop-down__options-pane") &&
+            component.querySelector(":scope > qp-tooltip");
         return {control_ref, focused, selected, shown, anchors: found.length, open: true,
+            popup_focused: focused || ownsFocus(pane, true),
+            ...(tracksTooltip ? {popup_settled: [component, ...component.children]
+                .every(el => el.hasAttribute("hidetooltip"))} : {}),
+            standard_option: Boolean(option?.matches(".drop-down__option") && component),
+            highlighted: Boolean(option?.matches(".ddSelection, [aria-selected=true]")),
             display: option ? caption(option) : null, point: point(option), dismiss: point(opener),
             candidates: choices.slice(0, 12).map(caption)};
     };
     const tabBars = () => all(scope, 'qp-tabbar, [role="tablist"]');
+    const layoutEvidence = () => ({
+        screen_roots: roots.length || Number(Boolean(doc.querySelector(markers))),
+        screen_frames: docs.filter(page => page.querySelector(markers)).length,
+        toolbars: all(doc, ".top-bar-cont, [data-form-toolbar]").length,
+        tab_bars: tabBars().length,
+    });
     const barName = (bar) => trim(bar.id || bar.getAttribute("aria-label"));
     const tabDescription = ({el, bar, name, active}) =>
         ({name, label: trim(label(el) || el.innerText), container: barName(bar), active});
@@ -418,26 +490,42 @@
     };
     const compactSnapshot = (result, target) => {
         const items = result[target.kind].filter(item => (!target.container || eq(item.container, target.container) ||
+            eq(item.section_owner, target.container) || eq(item.section_caption, target.container) ||
             (item.grid && eq(item.grid, target.container))) && (!target.view || eq(item.view, target.view)));
         const matched = matchesByName(items, target.name);
         const limit = target.limit ?? 12;
         return {...result, fields: [], grids: [], actions: [], [target.kind]: matched.slice(0, limit),
             truncated: matched.length > limit};
     };
-    const header = (grid) => all(grid, '[role="columnheader"], thead th').filter(
-        el => !el.matches(".row-selector") && (el.closest(gridSelector) === grid || grid.contains(el.closest(gridSelector)))
-    ).map((el, index) => {
-        const caption = trim(el.innerText || el.getAttribute("title"));
-        return {el, name: trim(el.getAttribute("key") || el.getAttribute("data-column") || caption || "column_" + (index + 1)),
-            caption, filtered: el.classList.contains("filtered") || el.hasAttribute("data-filter-value"),
-            filterValue: el.getAttribute("data-filter-value"), sort: el.getAttribute("aria-sort")};
-    });
+    const header = (grid) => {
+        const owned = all(grid, '[role="columnheader"], thead th').filter(el => !el.matches(".row-selector") &&
+            el.closest(gridSelector) === grid);
+        const actual = owned.filter(el => el.closest(".grid-header") || el.matches('[role="columnheader"]'));
+        return (actual.length ? actual : owned).map((el, index) => {
+            const caption = trim(el.innerText || el.getAttribute("title"));
+            return {el, name: trim(el.getAttribute("key") || el.getAttribute("data-column") || caption || "column_" + (index + 1)),
+                caption, filtered: el.classList.contains("filtered") || el.hasAttribute("data-filter-value"),
+                filterValue: el.getAttribute("data-filter-value"), sort: el.getAttribute("aria-sort")};
+        });
+    };
     const renderId = el => {
         const state = globalThis.acumaticaMcpRenderIdentity ??= {elements: new WeakMap(), next: 0,
             prefix: Date.now().toString(36) + Math.random().toString(36).slice(2)};
         if (!state.elements.has(el)) state.elements.set(el, state.prefix + "-" + ++state.next);
         return state.elements.get(el);
     };
+    const transientPopups = () => all(doc, ".drop-down__options-pane, .qp-tool-bar-menu, .qp-tabbar-menu")
+        .slice(0, 8).map(popup => {
+            const linked = popup.id ? all(doc, "[aria-controls]").filter(el => el.getAttribute("aria-controls") === popup.id) : [];
+            const openerId = popup.id?.replace(/(?:_dd|_menu_items)$/, "");
+            const fromId = openerId && openerId !== popup.id
+                ? all(doc, "#" + CSS.escape(openerId)) : [];
+            const owner = choose([...new Set([...linked, ...fromId])]);
+            return {popup, owner: owner && scope.contains(owner) ? owner : null};
+        });
+    const overlays = () => transientPopups().map(({popup, owner}) => ({
+        ...describeCover(popup), ref: renderId(popup), dismissible: Boolean(owner)
+    }));
     const textTarget = (editor, detail = {}) => {
         if (disabled(editor)) return {...detail, point: null};
         const editor_ref = renderId(editor);
@@ -448,7 +536,8 @@
 
             globalThis.acumaticaMcpTextGuard?.close();
             const events = new AbortController();
-            const guard = {editor, token: options.text_check.arm, delivered: false, blocked: false};
+            const guard = {editor, token: options.text_check.arm, delivered: false, blocked: false,
+                masked: Boolean(options.text_check.masked), initial: editor.value, keypress: false};
             const timer = setTimeout(() => guard.close(), 15000);
             guard.close = () => {
                 clearTimeout(timer);
@@ -467,7 +556,11 @@
             for (const page of docs) {
                 page.addEventListener("beforeinput", requireTarget, listener);
                 page.addEventListener("keydown", event => {
-                    if (event.key === "Backspace") requireTarget(event);
+                    if (event.key === "Backspace" || guard.masked) requireTarget(event);
+                }, listener);
+                if (guard.masked) page.addEventListener("keypress", event => {
+                    if (targetMatches(event)) guard.keypress = true;
+                    else requireTarget(event);
                 }, listener);
                 page.addEventListener("input", event => { if (targetMatches(event)) guard.delivered = true; }, listener);
             }
@@ -482,6 +575,16 @@
         return (hash >>> 0).toString(36);
     };
     const rowRefId = item => renderId(item.row) + "-" + rowValueHash(item);
+    const gridViewport = grid => {
+        const inner = grid.querySelector(".grid-content-wrap, [data-virtual-scroll]");
+        if (!inner || inner.scrollHeight > inner.clientHeight + 2 ||
+                !inner.querySelector("tr[data-index], [role=row][aria-rowindex]")) return inner;
+        for (let ancestor = inner.parentElement; ancestor; ancestor = ancestor.parentElement) {
+            if (ancestor.scrollHeight > ancestor.clientHeight + 2 &&
+                /auto|scroll/.test(ancestor.ownerDocument.defaultView.getComputedStyle(ancestor).overflowY)) return ancestor;
+        }
+        return inner;
+    };
     const gridCheckbox = cell => {
         const icon = choose(all(cell, "i.control-GridCheck, i.control-GridUncheck"));
         if (icon) return {control: cell, value: icon.classList.contains("control-GridCheck")};
@@ -497,7 +600,7 @@
         const names = new Set(cols.map(col => col.name));
         const indexed = all(grid, "tbody tr, [role=row]").filter(row =>
             row.querySelector('td:not(.row-selector), [role="gridcell"]') && !row.closest('[role="columnheader"], thead'));
-        const rowLimit = options.want === "grid_read" ? Math.min(200, options.limit) : 201;
+        const rowLimit = options.want === "grid_read" ? Math.min(200, options.limit + 6) : 201;
         const rawRows = indexed.slice(0, rowLimit);
         const rows = rawRows.map(row => {
             const cells = Array.from(row.querySelectorAll(':scope > td:not(.row-selector), :scope > [role="gridcell"]:not(.row-selector)'));
@@ -515,7 +618,9 @@
                 }
             });
             const ordinal = row.getAttribute("data-index") ?? row.getAttribute("aria-rowindex");
-            return {row, values, columns, index: /^\d+$/.test(ordinal ?? "") ? Number(ordinal) : null,
+            const summary = row.matches(".total-row, .grid-total-row, [data-row-kind=total], [data-row-kind=summary]") ||
+                row.cells?.[0]?.getAttribute("data-row-kind") === "total";
+            return {row, values, columns, index: /^\d+$/.test(ordinal ?? "") ? Number(ordinal) : null, summary,
                 rendered_key: trim(row.getAttribute("data-row-key"), 384) || null};
         });
         const total = grid.getAttribute("data-total-rows") || grid.getAttribute("aria-rowcount") ||
@@ -524,56 +629,69 @@
         const range = trim(counter?.textContent).match(/^Records (\d+)[–-](\d+) of (\d+)$/i);
         const displayedTotal = range && Number(range[1]) <= Number(range[2]) && Number(range[2]) <= Number(range[3])
             ? Number(range[3]) : null;
-        const scroller = grid.querySelector(".grid-content-wrap, [data-virtual-scroll]");
         return {cols, rows, renderedCount: indexed.length, moreRendered: indexed.length > rawRows.length,
-            total: /^\d+$/.test(total ?? "") ? Number(total) : displayedTotal, scroller};
+            total: /^\d+$/.test(total ?? "") ? Number(total) : displayedTotal};
     };
 
     const validation = () => {
         const issues = {errors: [], warnings: []};
-        const seen = new Set();
+        const groups = new Map();
+        const headers = new Map();
         const nodes = all(scope, '[aria-invalid="true"], [role="alert"], [data-error-level], ' +
-            '.err-level-icon-Error, .err-level-icon-error, .err-level-icon-Warning, .err-level-icon-warning').slice(0, 80);
-        for (const el of nodes) {
+            '.err-level-icon-Error, .err-level-icon-error, .err-level-icon-Warning, .err-level-icon-warning');
+        for (const el of nodes.slice(0, 100)) {
             const owner = el.closest("[data-error-level]") || el;
             const level = trim(owner.getAttribute("data-error-level")).toLowerCase();
             const kind = /^(2|3|warning|rowwarning)$/.test(level) || el.matches(".err-level-icon-Warning, .err-level-icon-warning")
                 ? "warnings" : "errors";
             if (kind === "errors" && !/^(4|5|error|rowerror)$/.test(level) &&
                 !el.matches('[aria-invalid="true"], [role="alert"], .err-level-icon-Error, .err-level-icon-error')) continue;
+            const errorID = el.getAttribute("aria-errormessage");
             const message = trim(redact(owner.getAttribute("data-tooltip") ||
-                el.getAttribute("aria-errormessage") || owner.innerText || (kind === "warnings" ? "Validation warning" : "Validation error")));
+                (errorID && el.ownerDocument.getElementById(errorID)?.innerText) || owner.getAttribute("title") ||
+                owner.innerText || (kind === "warnings" ? "Validation warning" : "Validation error")));
             const cell = el.closest('td, [role="gridcell"]');
             const row = el.closest('tr, [role="row"]');
-            const grid = row?.closest(gridSelector);
+            const grid = row?.closest("qp-grid, [data-grid], table[data-grid-name]") || row?.closest(gridSelector);
             const item = {field: trim(el.name || owner.id), message};
             if (grid && row) {
-                item.grid = gridIdentity(grid).name;
+                const identifier = gridIdentity(grid);
+                item.grid = identifier.name || identifier.container || identifier.label || null;
                 if (cell && !cell.matches(".row-selector")) {
-                    item.column = trim(cell.getAttribute("data-column") || header(grid)[Array.from(row.children)
-                        .filter(child => child.matches('td:not(.row-selector), [role="gridcell"]:not(.row-selector)')).indexOf(cell)]?.name);
+                    if (!headers.has(grid)) headers.set(grid, header(grid));
+                    const position = Array.from(row.children).filter(child =>
+                        child.matches('td:not(.row-selector), [role="gridcell"]:not(.row-selector)')).indexOf(cell);
+                    item.column = trim(cell.getAttribute("data-column") || headers.get(grid)[position]?.name) || null;
                 }
                 const index = row.getAttribute("data-index") ?? row.getAttribute("aria-rowindex");
                 if (/^\d+$/.test(index ?? "")) item.row_index = Number(index);
                 if (row.hasAttribute("data-row-key")) item.rendered_key = trim(redact(row.getAttribute("data-row-key")));
             }
-            const key = JSON.stringify([kind, item.grid, item.column, item.row_index, item.rendered_key,
-                item.grid ? null : item.field, message]);
-            if (message && !seen.has(key) && issues[kind].length < 20) {
-                seen.add(key);
-                issues[kind].push(item);
-            }
+            const field = el.closest("qp-field, [data-field]");
+            const key = JSON.stringify([kind, renderId(row || field || owner), message]);
+            if (!groups.has(key)) groups.set(key, {kind, entries: new Map()});
+            const entries = groups.get(key).entries;
+            if (!entries.has(item.column ?? null)) entries.set(item.column ?? null, item);
         }
-        return issues;
+        for (const {kind, entries} of groups.values()) {
+            if (entries.has(null) && entries.size === 2) entries.delete(null);
+            issues[kind].push(...entries.values());
+        }
+        const truncated = nodes.length > 100 || issues.errors.length > 20 || issues.warnings.length > 20;
+        return {errors: issues.errors.slice(0, 20), warnings: issues.warnings.slice(0, 20), truncated};
     };
-    const {errors, warnings} = validation();
+    const {errors, warnings, truncated: validationTruncated} = validation();
+    const processingVisible = all(doc, ".qp-lr.qp-status-inprocess, #processing_dialog_status_message").length > 0;
     const screenKind = saveButtons.length || keyFields.length && (newRecord || Object.keys(record).length) ? "form" :
         gridOwners.length ? "grid" : fields.length ? "form" : "unknown";
     const common = {state, screen_id: topScreen, context, record, busy, modern, dialog: dialogLabel || null,
+        ...(processingVisible ? {processing_visible: true} : {}),
         screen_kind: screenKind,
         dialog_id: dialogID || null, dialog_detail: dialogDetail, key_fields: keyFields, new_record: Boolean(newRecord), errors,
-        field_count: fields.length, blank_form: blankForm, blank_key_editors: blankKeyEditors,
+        field_count: fields.length, blank_form: blankForm, blank_key_editors: blankKeyEditors, blank_candidate: blankCandidate,
         dialog_ref: modal ? renderId(modal) : null,
+        ...(errors.length || warnings.length ? {validation_coverage: "rendered_scope"} : {}),
+        ...(validationTruncated ? {validation_truncated: true} : {}),
         ...(warnings.length ? {warnings} : {}),
         dirty: dirtyMarkers.length > 0 ? true : cleanMarkers.length > 0 ? false : null,
         save_status: saveStatus || null, save_enabled: saveButtons.some(item => item.enabled),
@@ -587,15 +705,18 @@
         const shownFields = fallbackFields.length ? [...fallbackFields,
             ...fields.filter(field => !fallbackFields.some(fallback => fallback.editor === field.editor))] : fields;
         const result = {...common, section: section ? label(section) || section.id : null,
+            overlays: overlays(), ...(kind === "actions" || kind === "tabs" ? {layout: layoutEvidence()} : {}),
             screen_kind: screenKind,
             fields: items("fields", shownFields, 100)
-                .map(({host, identity, editor, lookup, value}) =>
+                .map(({host, identity, editor, lookup, value, selectedKey}) =>
                 ({...identity, value, editable: Boolean(editor && !disabled(editor)), lookup: Boolean(lookup),
-                    section_owner: sectionOwner(host),
+                    ...(selectedKey != null ? {selected_key: selectedKey} : {}),
+                    section_owner: sectionOwner(host), section_caption: sectionCaption(host),
                     ...(kind ? {editor_kind: editorKind(host, editor, lookup)} : {}),
                     max_length: editor?.maxLength > 0 ? editor.maxLength : null,
                     required: Boolean(editor?.required || editor?.getAttribute("aria-required") === "true")})),
-            grids: items("grids", gridOwners, 24).map(el => ({...gridIdentity(el), section_owner: sectionOwner(el)})),
+            grids: items("grids", gridOwners, 24).map(el => ({...gridIdentity(el), section_owner: sectionOwner(el),
+                section_caption: sectionCaption(el)})),
             actions: items("actions", buttons.filter(item => item.name || item.label), 60)
                 .map(({el, name, label: caption, enabled, scope: sectionName}) => ({name, label: caption, enabled,
                     scope: sectionName, ...(kind ? {container: trim(el.closest(gridSelector)?.id ||
@@ -626,8 +747,20 @@
             Object.entries(options.expectedKey).some(([key, value]) => record[key] !== value)))) {
         return {...common, state: "record_context_changed"};
     }
+    if (options.want === "dismiss_popup") {
+        if (common.dialog_ref !== options.dialog_ref) return {...common, state: "record_context_changed"};
+        const panes = transientPopups();
+        const target = panes.find(({popup}) => renderId(popup) === options.popup_ref);
+        if (!target || !target.owner) return {...common, popup: Boolean(target)};
+        const {popup, owner} = target;
+        const focused = ownsFocus(popup, true) || ownsFocus(owner, true);
+        const opener = owner.querySelector(".buttonsCont") || owner;
+        return {...common, popup: true, escape: focused && Boolean(point(popup, false)),
+            ...locate(opener)};
+    }
     if (options.want === "screen_tab") {
-        const status = {...common, foreground: document.visibilityState === "visible" && document.hasFocus()};
+        const status = {...common, layout: layoutEvidence(),
+            foreground: document.visibilityState === "visible" && document.hasFocus()};
         if (modal || state !== "ready") return status;
         const groups = tabBars().filter(bar => !options.container || eq(barName(bar), options.container)).map(tabOptions);
         const entries = groups.flatMap(group => group.entries);
@@ -637,8 +770,9 @@
         const choice = candidates[0]?.entry;
         if (choice?.active) return {...status, selected: true, screen_tab: tabDescription(choice)};
         for (const el of choice?.targets || []) {
-            const tabPoint = disabled(el) ? null : point(el);
-            if (tabPoint) return {...status, point: tabPoint, screen_tab: tabDescription(choice)};
+            const hit = locate(el);
+            if (hit.point) return {...status, ...hit, screen_tab: tabDescription(choice)};
+            if (hit.obstruction) status.obstruction = hit.obstruction;
         }
         const group = choice ? groups.find(group => group.entries.includes(choice)) : choose(groups);
         const opener = group && !group.openerIsOpen && !disabled(group.opener) ? point(group.opener) : null;
@@ -653,12 +787,14 @@
             return {...common, state: "record_context_changed"};
         }
         const roleSelectors = {
-            button: "button, qp-button, [role=button], [data-cmd]", link: "a[href], [role=link]",
+            button: "button, qp-button, [role=button], [data-cmd]",
+            link: "a[href], [role=link], .qp-selector-link-text",
             tab: '[role=tab], .qp-tabbar-tab', menuitem: "[role=menuitem], .qp-tool-bar-menu-item",
             checkbox: "input[type=checkbox], [role=checkbox]",
         };
         const everyRole = Object.values(roleSelectors).join(", ");
         const inContainer = el => {
+            if (matchesSection(el, options.container)) return true;
             for (let node = el; node; node = node.parentElement) {
                 if ([node.id, node.getAttribute?.("wg-container"), node.getAttribute?.("data-container")]
                     .some(value => value && eq(value, options.container))) return true;
@@ -685,10 +821,12 @@
         const direct = locateCommand(pool.filter(inScope), !fallback);
         if (direct.length) {
             const choice = choose(direct);
-            return {...common, point: point(choice, fallback), action: actionIdentity(choice, actionScope(choice)),
+            return {...common, ...locate(choice), action: actionIdentity(choice, actionScope(choice)),
                 dialog_result: inDialog ? dialogResult(choice) : "",
                 candidates: direct.slice(0, 8).map(command)};
         }
+        const covered = choose(locateCommand(pool.filter(inScope), false));
+        if (covered) return {...common, ...hitTest(covered, false)};
         if (fallback) {
             const near = pool.filter(el => inScope(el) && [label(el), el.innerText].some(
                 value => value && trim(value, 200).toLowerCase().includes(trim(options.command).toLowerCase())));
@@ -707,13 +845,16 @@
     }
     if (options.want === "visible") {
         const hasContainer = (el) => [el.id, el.getAttribute("wg-container"), el.getAttribute("data-container")]
-            .some(value => value && eq(value, options.container));
-        const areas = options.container ? all(scope, "[id], [wg-container], [data-container]").filter(hasContainer) : [scope];
+            .some(value => value && eq(value, options.container)) ||
+            el.matches('qp-tab,[role="tabpanel"]') && matchesSection(el, options.container);
+        const areas = options.container ? all(scope, '[id], [wg-container], [data-container], qp-tab, [role="tabpanel"]')
+            .filter(hasContainer) : [scope];
         const outer = areas.filter(el => !areas.some(other => other !== el && other.contains(el)));
         if (!outer.length) return {...common, found: false};
-        const selector = 'button, qp-button, a[href], [role=button], [role=menuitem], [role=tab], [role=link], [data-cmd], ' +
+        const selector = 'button, qp-button, a[href], .qp-selector-link-text, [role=button], [role=menuitem], [role=tab], [role=link], [data-cmd], ' +
             'input:not([type=hidden]):not([type=password]), select, textarea, [contenteditable=true]';
         const caption = el => (el.matches(editorSelector) ? label(el.closest("qp-field, [data-field]")) : "") ||
+            (el.closest(".filter-dialog .sorts-and-filters .editors .drop-down__editor") ? "Filter condition" : "") ||
             label(el) || el.innerText;
         const controls = outer.flatMap(area => all(area, selector)).filter((el, _, items) => !items.some(
             other => other !== el && other.contains(el) && other.matches("button, qp-button, a[href], [role=button]")))
@@ -730,8 +871,10 @@
                 length += part.length + 1;
             }
         }
-        return {...common, found: true, text: trim(redact(parts.join("\n")), 2000), truncated: controls.length > 50 || length > 2000,
-            controls: controls.slice(0, 50).map(el => ({kind: el.getAttribute("role") || el.localName,
+        return {...common, found: true, overlays: overlays(), text: trim(redact(parts.join("\n")), 2000),
+            truncated: controls.length > 50 || length > 2000,
+            controls: controls.slice(0, 50).map(el => ({kind: el.getAttribute("role") ||
+                (el.matches(".qp-selector-link-text") ? "link" : el.localName),
                 label: trim(redact(caption(el)), 120),
                 name: trim(redact(el.getAttribute("data-cmd") || el.id || el.name), 80),
                 container: container(el), ...(el.matches(textboxSelector) ? {editor_role: "textbox"} : {}),
@@ -746,7 +889,9 @@
         const item = choose(candidates);
         if (!item) return {...common, candidates: candidates.slice(0, 8).map(x => x.identity)};
         const el = options.lookup ? item.lookup : item.editor;
-        const detail = {identity: item.identity, value: item.value, editor: el?.type || el?.tagName,
+        const detail = {identity: item.identity, value: item.value, selected_key: item.selectedKey,
+            editor: el?.type || el?.tagName,
+            masked_date: el?.type === "text" && Boolean(el.closest("qp-datetime-edit, qp-datetime-edit-utc, .qp-datetime__editor")),
             editor_kind: editorKind(item.host, item.editor, item.lookup)};
         return {...common, ...(options.lookup ? locate(el, detail) : textTarget(el, detail))};
     }
@@ -809,7 +954,19 @@
             return {...common, column_name: col?.name, trigger: Boolean(visible(trigger)), filter_dialog_id: grid.id && grid.id + "_fd",
                 ...locate(visible(trigger) ? trigger : col?.el)};
         }
-        const {cols, rows, total, scroller, renderedCount, moreRendered} = gridData(grid);
+        const scroller = gridViewport(grid);
+        if (options.want === "grid_scroll") {
+            if (!scroller || renderId(scroller) !== options.scroll_ref || scroller.scrollTop !== options.scroll_start) {
+                return {...common, moved: false};
+            }
+            const current = scroller.scrollTop;
+            const maximum = scroller.scrollHeight - scroller.clientHeight;
+            if (current >= maximum - 2) return {...common, moved: false};
+            scroller.scrollTo({top: Math.min(maximum, current + Math.max(30, Math.round(scroller.clientHeight * 0.6))),
+                behavior: "instant"});
+            return {...common, moved: scroller.scrollTop > current};
+        }
+        const {cols, rows, total, renderedCount, moreRendered} = gridData(grid);
         const pageValue = (number || pager)?.querySelector("input")?.value;
         const page = /^\d+$/.test(pageValue ?? "") ? Number(pageValue) : null;
         const result = {...common, identity: gridIdentity(grid), columns: cols.slice(0, 40).map(({name, caption, filtered, filterValue, sort}) =>
@@ -822,7 +979,10 @@
             const output = [];
             const windowSignature = [];
             let size = 0;
-            for (const [position, observed] of rows.slice(0, rowLimit).entries()) {
+            let dataRows = 0;
+            let responseLimited = false;
+            for (const [position, observed] of rows.entries()) {
+                if (!observed.summary && dataRows >= rowLimit) break;
                 const {index, rendered_key} = observed;
                 const values = options.columns?.length
                     ? Object.fromEntries(options.columns.filter(name => Object.hasOwn(observed.values, name))
@@ -830,26 +990,31 @@
                     : observed.values;
                 const hash = rowValueHash(observed);
                 const item = {values, index: index ?? (result.virtual ? null : position), rendered_key,
+                    ...(observed.summary ? {row_kind: "summary"} : {}),
                     row_id: renderId(observed.row) + "-" + hash};
                 size += JSON.stringify(item).length;
-                if (size > 35000) break;
+                if (size > 35000) {
+                    responseLimited = true;
+                    break;
+                }
                 output.push(item);
+                if (!observed.summary) dataRows++;
                 windowSignature.push([item.index, rendered_key, hash]);
             }
             const rect = scroller?.getBoundingClientRect();
             return {...result, rows: output, rendered_count: renderedCount, window_signature: windowSignature,
-                response_limited: rows.length > output.length,
+                response_limited: responseLimited,
                 remaining_rendered: moreRendered || rows.length > output.length,
-                scroll: scroller && rect?.height ? {point: point(scroller, false), height: rect.height,
-                    start: scroller.scrollTop, end: scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 2} : null};
+                scroll: scroller && rect?.height ? {ref: renderId(scroller), start: scroller.scrollTop,
+                    end: scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 2} : null};
         }
-        const rowsWithKey = rows.filter((item, position) => options.reconcileRow && options.rowRenderedKey
+        const rowsWithKey = rows.filter((item, position) => !item.summary && (options.reconcileRow && options.rowRenderedKey
             ? item.rendered_key === options.rowRenderedKey
             : options.rowIndex !== undefined && options.rowIndex !== null
             ? (item.index ?? position) === options.rowIndex && (options.rowRenderId ?
                 options.rowRenderId === renderId(item.row) && options.rowRenderedKey === item.rendered_key :
                 options.rowId === rowRefId(item))
-            : Object.entries(options.key).every(([name, value]) => item.values[name] === value));
+            : Object.entries(options.key).every(([name, value]) => item.values[name] === value)));
         const row = choose(rowsWithKey)?.row;
         if (options.want === "grid_cell") {
             const technical = cols.filter(item => eq(item.name, options.column));
@@ -897,7 +1062,24 @@
             (el.protocol === root.protocol && inside(new URL(el.href)))) : [];
         const matchingLinks = cellLinks.filter(el => Object.values(options.key).includes(trim(el.innerText, 384)));
         const link = choose(matchingLinks.length ? matchingLinks : cellLinks);
-        return {...result, matches: rowsWithKey.length, link_count: cellLinks.length, ...locate(link)};
+        let destination;
+        if (typeof link?.href === "string" && link.href && !/^(?:#|javascript:)/i.test(link.getAttribute("href") || "")) {
+            const url = new URL(link.href);
+            const parameters = [...url.searchParams];
+            const screen = parameters.find(([name]) => eq(name, "ScreenID"))?.[1];
+            if (inside(url) && /^[a-z]{2}\d{4}[a-z0-9]{2}$/i.test(screen || "")) {
+                const mapping = Object.create(null);
+                for (const [column, value] of Object.entries(options.key)) {
+                    if (Object.values(options.key).filter(item => item === value).length !== 1) continue;
+                    const match = choose(parameters.filter(([name, candidate]) =>
+                        !eq(name, "ScreenID") && /^[a-z][a-z0-9_.]{0,80}$/i.test(name) && candidate === value));
+                    if (match) mapping[column] = match[0];
+                }
+                destination = {screen_id: screen.toUpperCase(), mapping};
+            }
+        }
+        return {...result, matches: rowsWithKey.length, link_count: cellLinks.length,
+            ...(destination ? {destination} : {}), ...locate(link)};
     }
     if (options.want === "lookup" && modal) {
         const grids = gridsWithin(modal);
@@ -908,8 +1090,7 @@
         const optionKey = el => el.getAttribute("data-lookup-key") || trim(el.innerText);
         const keys = [...rows.map(rowKey), ...optionsShown.map(optionKey)].filter(Boolean);
         const search = choose(all(modal, 'qp-filter-box input, input[data-lookup-search]'));
-        const empty = all(modal, "qp-empty-message, [data-empty-grid], [data-empty-lookup]").length > 0 ||
-            (data.length > 0 && data.every(grid => grid.total === 0));
+        const empty = all(modal, "qp-empty-message, [data-empty-grid], [data-empty-lookup]").length > 0;
         const result = {...common, lookup_present: Boolean(grids.length || optionsShown.length || search || empty),
             rows_state: busy ? "loading" : keys.length ? "rendered" : empty ? "empty" : "loading",
             search_value: search?.value ?? null, keys: keys.slice(0, 50)};
@@ -957,7 +1138,8 @@
             (cancel ? /(?:^|_)cancel$/i : /(?:^|_)ok$/i).test(el.id) ||
             (cancel ? ["cancel"] : ["ok", "apply"]).some(value => eq(command(el), value) || eq(label(el), value)));
         const outer = buttons.filter(el => !buttons.some(other => other !== el && other.contains(el)));
-        return {...common, filter_scope, ...locate(choose(outer))};
+        const button = choose(outer);
+        return {...common, filter_scope, ...(!cancel || disabled(button) ? locate(button) : hitTest(button, true, true))};
     }
     return common;
 })

@@ -50,6 +50,18 @@ def status_signature(data):
             [{key: value for key, value in entry.items() if key != "elapsed"}
              for entry in data.get("observations", [])]]
 
+async def sample_operation(tab, base, origin):
+    if tab.dialog:
+        return {"state": "manual_dialog"}
+    return await tab.evaluate(f"({STATUS})({json_bytes(base).decode()})", origin=origin)
+
+
+def describe_operation(data, epoch):
+    output = {**data, "observations": [{**entry, "message": redact(entry.get("message"))}
+                                      for entry in data.get("observations", [])]}
+    signature = [epoch, *status_signature(output)]
+    return {**output, "observation_id": sha256(json_bytes(signature)).hexdigest()[:24]}
+
 
 class Diagnostics:
     def __init__(self, modern):
@@ -66,9 +78,7 @@ class Diagnostics:
             async with tab.lock:
                 if tab.navigation_epoch != epoch:
                     return {"state": "screen_changed"}
-                if tab.dialog:
-                    return {"state": "manual_dialog"}
-                return await tab.evaluate(f"({STATUS})({json_bytes(base).decode()})", origin=origin)
+                return await sample_operation(tab, base, origin)
 
         first = await sample()
         screen = first.get("screen_id")
@@ -76,15 +86,16 @@ class Diagnostics:
         def summarize(data):
             if screen and data.get("screen_id") not in (None, screen):
                 data = {"state": "screen_changed", "screen_id": data["screen_id"]}
-            output = {**data, "observations": [{**entry, "message": redact(entry.get("message"))}
-                                              for entry in data.get("observations", [])]}
-            signature = [epoch, *status_signature(output)]
-            return {**output, "observation_id": sha256(json_bytes(signature)).hexdigest()[:24]}
+            return describe_operation(data, epoch)
 
         result = summarize(first)
         if after == result["observation_id"] and wait_ms and first["state"] in ("observed", "no_observation"):
             result = await self.wait_for_status(tab, base, origin, epoch, first, summarize, sample, wait_ms)
-        return {**result, "tab_id": tab_id, "observation_changed": result["observation_id"] != after,
+        navigation = {}
+        if getattr(tab, "action_navigation", None):
+            async with tab.lock:
+                navigation = await self.ui.action_navigation(tab, base, result.get("screen_id"), check_source=True)
+        return {**result, **navigation, "tab_id": tab_id, "observation_changed": result["observation_id"] != after,
                 "checked_at": datetime.now(timezone.utc).isoformat(),
                 "correlation": "visible_ui_only"}
 
@@ -151,6 +162,8 @@ class Diagnostics:
         screen = await self.ui.inspect_screen(tab_id, {"kind": "actions", "limit": 1})
         output = {"tab_id": tab_id, "state": "diagnosed", "screen": compact(screen),
                   "errors": screen.get("errors", []), "dialog_detail": screen.get("dialog_detail")}
+        output.update({name: screen[name] for name in ("overlays", "layout", "validation_coverage", "validation_truncated")
+                       if name in screen})
         if screen.get("warnings"):
             output["warnings"] = screen["warnings"]
         tab = self.ui.tab(tab_id)

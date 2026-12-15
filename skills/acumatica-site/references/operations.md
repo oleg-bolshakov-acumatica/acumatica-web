@@ -14,10 +14,17 @@ The first request after Chrome startup, sign-in, or a period of inactivity can t
 
 - Use the first conclusive observation. Call `get_operation_status` for LongRun or the processing dialog in the originating context. Pass the last `observation_id` as `after` with a short `wait_ms`. The wait can return early when the status, message, or processing count changes. Timer ticks leave the observation ID unchanged. If the screen changes, recover the original record context before drawing a conclusion. Slow down observations when the state remains stable. If the user asks for completion, follow the operation until its result or a concrete blocker is known.
 - Check `dispatch` in a command result for the click and same-tab requests observed after it. Use the requested field value, grid change, validation, or dialog as evidence of the outcome. Use `wait_for(dialog_open)` if the intended dialog opens late. When the result includes `pending_client_work`, inspect the original context before another command.
+- Use `operation.observation_id` from an action result to follow the same visible LongRun. Check `opened_tabs` in the action and status results for a linked destination. Verify its screen and record before acting there. For `window_requested_unconfirmed`, preserve the original operation outcome and use the originating record's verified related-record link when available.
 - Verify the expected result when the operation reports completion or a warning. A missing banner can also mean it was dismissed. Re-read the expected record before repeating a command whose outcome is uncertain.
 - Check the `errors` and `warnings` from `diagnose_screen`. For grid validation, use the rendered grid, column, and row information to locate the affected line. Use its visible tooltip or Trace if the available text is incomplete.
-- Use `read_trace` from the originating screen when the visible validation message is insufficient or the user requests it. Inspect the returned request list, use `request_index` to choose a relevant request, and read stack frames only when useful. Compare time, screen, operation, and symptoms. Use Settings → Trace through an authorized Chrome surface as the general fallback.
+- Use `read_trace` from the originating screen when the visible validation message is insufficient or the user requests it. Inspect the returned request list, use `request_index` to choose a relevant request, and read stack frames only when useful. Compare time, screen, operation, and symptoms. If MCP cannot read the Trace view, report the observed state. When Trace is needed to continue, ask the user for the relevant entries from Settings → Trace.
 - Use `get_site_info` for build and database version. Pass `source="about"` when the displayed application build is specifically relevant.
+
+## Recover a covered screen
+
+Read `overlays` from `read_visible` or `diagnose_screen`. For an observed dismissible popup, use `press_control(role="popup", label=<popup ref>)` with the original screen or record reference. Verify closure before using the parent dialog's Cancel or another control. Use the dialog's own explicit reply for a business confirmation.
+
+When the user authorizes discarding the current changes, prefer the form's Cancel. To explicitly discard with a reload, pass `refresh=true`, `discard_changes=true`, and the verified current `record_ref` to `open_screen`. Check the resulting record or fresh draft before continuing.
 
 ## Enable or disable a feature
 

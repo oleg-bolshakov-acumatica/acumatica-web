@@ -13,8 +13,8 @@ from acumatica_contract import (
     decode_json, envelope, json_bytes, validate_arguments,
 )
 from . import metrics
-from .budget import fit
 from .evidence import Evidence
+from .response_size import fit
 
 
 # Each failure points to a fallback that can verify the same target.
@@ -67,7 +67,7 @@ class Application:
                 "duplicate_request", "This call is already active.").details)
         self.running[request_id] = asyncio.current_task()
         args = dict(args)
-        budget = args.pop("max_bytes", None)
+        max_bytes = args.pop("max_bytes", None)
         call = dict(args)
         sample = {"cdp_calls": 0, "cdp_wait_ms": 0, "version_probes": 0}
         collect_metrics = self.include_metrics or REQUESTS.isEnabledFor(logging.DEBUG)
@@ -83,10 +83,10 @@ class Application:
                 sample["result_bytes"] = len(json_bytes(result))
             if self.include_metrics:
                 result = {**result, "metrics": {key: round(value, 3) for key, value in sample.items()}}
-                if budget:
-                    result["metrics"]["result_bytes"] = max(budget, sample["result_bytes"])
-            if budget:
-                result, _ = fit(result, budget)
+                if max_bytes:
+                    result["metrics"]["result_bytes"] = max(max_bytes, sample["result_bytes"])
+            if max_bytes:
+                result, _ = fit(result, max_bytes)
                 if self.include_metrics:
                     result["metrics"]["result_bytes"] = len(json_bytes({
                         key: value for key, value in result.items() if key != "metrics"

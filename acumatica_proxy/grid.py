@@ -5,6 +5,7 @@ import re
 from time import perf_counter
 
 from acumatica_contract import FILTER_OPERATORS, REFERENCE_DEFAULTS, OperationError, json_bytes
+from . import metrics
 from .modern import compact, identity
 from .sites import screen_id
 
@@ -97,7 +98,8 @@ class Grid:
                 target = await self.find_row(tab, base, grid_ref, guard, key, read, initial=target)
             if target.get("matches") != 1 or not target.get("column"):
                 raise OperationError("grid_cell_unresolved", "Locate the exact row and column using read_grid or filter_grid.",
-                                     coverage=target.get("coverage", "rendered_rows"))
+                                     coverage=target.get("coverage", "rendered_rows"),
+                                     **({"coverage_reason": target["coverage_reason"]} if target.get("coverage_reason") else {}))
             column = target["column"]
             if column in (key or {}):
                 raise OperationError("grid_key_edit_unsupported", "Use a field outside the row key for this grid edit.")
@@ -131,7 +133,7 @@ class Grid:
                 if target and target.get("grid_editor_open"):
                     raise OperationError("grid_editor_left_open", "Inspect the open grid editor before running another command.",
                                          **self.ui.control_evidence(base, "grid_cell_edit", editor))
-                raise OperationError("unsupported_grid_editor", "Inspect this cell's active editor in Chrome.",
+                raise OperationError("unsupported_grid_editor", "Inspect the active cell with read_visible in its grid.",
                                      **self.ui.control_evidence(base, "grid_cell_edit", editor))
             await tab.observe_network()
             target = await read(not checkbox)
@@ -258,14 +260,25 @@ class Grid:
         scroll = data["scroll"]
         if data["remaining_rendered"] or data.get("settling"):
             return None
-        can_scroll = data["virtual"] and scroll and scroll["point"]
+        can_scroll = data["virtual"] and scroll and scroll.get("ref") and not scroll["end"]
         pageable = data.get("next_page") is True
         page = pageable and (not can_scroll or scroll["end"])
         if page:
             target = await self.ui.read(tab, base, "grid_next_page", ref=ref, **guard)
             await tab.click(self.ui.require_point(target, "grid next page", allow_dialog=True))
-        elif can_scroll and (not scroll["end"] or data.get("next_page") is None):
-            await tab.scroll(scroll["point"], max(30, round(scroll["height"] * 0.6)))
+        elif can_scroll:
+            start = perf_counter()
+            try:
+                async with asyncio.timeout(0.75):
+                    target = await self.ui.read(tab, base, "grid_scroll", ref=ref, scroll_ref=scroll["ref"],
+                                                scroll_start=scroll["start"], **guard)
+                self.ui.require_ready(target, allow_dialog=True)
+            except TimeoutError:
+                return {"stop_reason": "scroll_step_timeout"}
+            finally:
+                metrics.elapsed("grid_scroll_ms", start)
+            if not target.get("moved"):
+                return {"stop_reason": "scroll_no_progress"}
         else:
             return None
 
@@ -273,12 +286,18 @@ class Grid:
             return item.get("page"), item.get("window_signature", item["rows"])
 
         previous = marker(data)
-        result, settled = await self.ui.wait(
-            lambda: self.read_once(tab, base, ref, guard, limit, **({"columns": columns} if columns else {})),
-            lambda item: not item["busy"] and not tab.network and marker(item) != previous,
-            seconds=1.6,
-        )
-        return {**result, "advanced_page": page} if result and settled else None
+        try:
+            async with asyncio.timeout(1.75):
+                result, settled = await self.ui.wait(
+                    lambda: self.read_once(tab, base, ref, guard, limit, **({"columns": columns} if columns else {})),
+                    lambda item: not item["busy"] and not tab.network and marker(item) != previous,
+                    seconds=1.6, phase="grid_page_ready_ms" if page else "grid_scroll_ready_ms",
+                )
+        except TimeoutError:
+            return {"stop_reason": "page_observation_timeout" if page else "scroll_observation_timeout"}
+        if result and settled:
+            return {**result, "advanced_page": page}
+        return {"stop_reason": "page_no_progress" if page else "scroll_no_progress"}
 
     async def find_row(self, tab, base, ref, guard, key, observe, *, initial=None):
         target = initial if initial is not None else await observe()
@@ -286,6 +305,7 @@ class Grid:
         if target.get("matches"):
             return target
         coverage = "rendered_rows"
+        stop = None
         try:
             async with asyncio.timeout(GRID_READ_SECONDS):
                 data = await self.read_ready(tab, base, ref, guard)
@@ -301,6 +321,8 @@ class Grid:
                     data = await self.advance(tab, base, ref, guard, data, 200)
                     if data is None:
                         break
+                    if stop := data.get("stop_reason"):
+                        break
                     if data.get("advanced_page"):
                         coverage = "paged_rows"
                     elif coverage == "rendered_rows":
@@ -311,7 +333,7 @@ class Grid:
                         return target
         except TimeoutError:
             raise OperationError("grid_key_not_found", "The search reached its time limit.", coverage=coverage) from None
-        return {**target, "coverage": coverage}
+        return {**target, "coverage": coverage, **({"coverage_reason": stop} if stop else {})}
 
     async def read_grid(self, tab_id, grid_ref, limit, columns=None, details=False, *, locked=False, settle=False):
         tab = self.ui.tab(tab_id)
@@ -324,7 +346,8 @@ class Grid:
                 raise OperationError("unknown_grid_column", "Use the grid's technical column names.",
                                      candidates=sorted(known)[:40])
             first = data
-            rows, seen, size = [], set(), 0
+            rows, summaries, seen, seen_summaries, size = [], [], set(), set(), 0
+            physical_pages, repeated_rows = {}, 0
             reason = "grid_settling" if data.get("settling") else None
             page_number = 0
             for _ in range(12):
@@ -333,10 +356,22 @@ class Grid:
                     reason = "grid_changed"
                     break
                 for row in data["rows"]:
+                    if row.get("row_kind") == "summary":
+                        signature = json_bytes(row["values"])
+                        if signature not in seen_summaries and len(summaries) < 6:
+                            seen_summaries.add(signature)
+                            summaries.append(row)
+                        continue
                     index = row["index"]
                     identity = (page_number, index) if index is not None else row.get("row_id")
                     if identity is not None and identity in seen:
                         continue
+                    if data.get("paged") and row.get("row_id"):
+                        physical = (row["row_id"], row.get("rendered_key"), json_bytes(row["values"]))
+                        earlier = physical_pages.setdefault(physical, page_number)
+                        if earlier != page_number:
+                            repeated_rows += 1
+                            continue
                     size += len(json_bytes(row))
                     if size > ROW_BYTES:
                         reason = "response_size_limit"
@@ -346,6 +381,8 @@ class Grid:
                     if len(rows) == limit:
                         break
                 if reason or len(rows) == limit:
+                    break
+                if first["total"] == len(rows) and data.get("next_page") is not True:
                     break
                 if data.get("response_limited"):
                     reason = "response_size_limit"
@@ -367,6 +404,8 @@ class Grid:
                     break
                 if next_data is None:
                     break
+                if reason := next_data.get("stop_reason"):
+                    break
                 if next_data.get("advanced_page"):
                     page_number += 1
                 data = next_data
@@ -381,12 +420,17 @@ class Grid:
             else:
                 coverage = "rendered_rows"
             if coverage != "requested_range" and reason is None:
-                reason = "end_of_grid" if data.get("empty") or data["total"] == len(rows) else "rendered_range"
+                at_end = not data.get("remaining_rendered") and data.get("next_page") is False
+                reason = "end_of_grid" if at_end or data.get("empty") or data["total"] == len(rows) else "rendered_range"
             shown = [column for column in first["columns"] if not columns or column["name"] in columns]
             rows = [self.shape_row(row, columns) for row in rows]
             output = {"tab_id": tab.id, "columns": shown if details else [column["name"] for column in shown],
                       "rows": rows, "coverage": coverage, "requested_limit": limit, "total_rows": first["total"],
                       "current_filter": self.observed_filters(tab, grid_ref, first), "coverage_reason": reason}
+            if summaries:
+                output["summary_rows"] = [{**self.shape_row(row, columns), "row_kind": "summary"} for row in summaries]
+            if repeated_rows:
+                output["repeated_rows"] = repeated_rows
             if first.get("unconfirmed_empty"):
                 output.update(empty_confirmed=False, coverage_reason="not_confirmed_empty",
                               hint="No rows and no empty marker. The grid may not have rendered. Use "
@@ -394,11 +438,11 @@ class Grid:
             if reason == "grid_settling":
                 output["settling"] = True
             more = data.get("next_page")
-            if data.get("remaining_rendered") or (data.get("scroll") or {}).get("end") is False:
-                more = True
-            elif more is None and first["total"] is not None and len(rows) == first["total"]:
+            if first["total"] == len(rows) and more is not True:
                 more = False
-            output["more_rows"] = more
+            elif data.get("remaining_rendered") or (data.get("scroll") or {}).get("end") is False:
+                more = True
+            output["more_rows"] = None if first.get("unconfirmed_empty") else more
             return output
 
     @staticmethod
@@ -431,7 +475,7 @@ class Grid:
                 output["grids"].append({"name": grid["name"], "state": error.details["code"]})
                 continue
             output["grids"].append({"name": grid["name"], "label": grid["label"], **{
-                key: data[key] for key in ("columns", "rows", "total_rows", "coverage", "coverage_reason",
+                key: data[key] for key in ("columns", "rows", "summary_rows", "repeated_rows", "total_rows", "coverage", "coverage_reason",
                                           "empty_confirmed", "settling", "more_rows", "hint") if key in data}})
         return output
 
@@ -489,8 +533,11 @@ class Grid:
                    "filterDialog": None, "token": FILTER_OPERATORS[operator], "labels": self.filter_labels[operator],
                    "filterValue": value}
 
-        async def in_popup(want, text_check=None):
-            return await self.ui.read(tab, base, want, text_check=text_check, **filters, **guard)
+        async def in_popup(want, text_check=None, choice_commit=None):
+            return await self.ui.read(tab, base, want, text_check=text_check, choice_commit=choice_commit, **filters, **guard)
+
+        async def condition(commit=None):
+            return await in_popup("filter_condition", choice_commit=commit)
 
         await tab.click(self.ui.require_point(target, "column filter command", allow_dialog=True))
         popup, opened = await self.ui.wait(lambda: in_popup("filter_condition"), lambda data: data.get("filter_scope"),
@@ -500,38 +547,50 @@ class Grid:
                                  **self.ui.control_evidence(base, "grid_column_filter"))
         filters["filterDialog"] = popup["filter_scope"]
         try:
-            await self.ui.choose_option(tab, lambda: in_popup("filter_condition"), "filter_operator_unavailable",
-                                        allow_dialog=True)
+            observed = await condition()
+            if not observed.get("selected"):
+                await self.ui.choose_option(tab, condition, "filter_operator_unavailable", allow_dialog=True, commit=True)
 
             async def editor(check=None):
                 return await in_popup("filter_value", check)
 
             field = await editor()
-            if field.get("reveal"):
+            if not (field.get("point") or field.get("reveal") or field.get("choice")):
+                field, _ = await self.ui.wait(
+                    editor, lambda data: data.get("point") or data.get("reveal") or data.get("choice"), seconds=0.8)
+            if field and field.get("reveal"):
                 await tab.click(field["reveal"])
                 field, _ = await self.ui.wait(editor, lambda data: data.get("point") or data.get("choice"), seconds=1)
             if field and field.get("choice"):
-                await self.ui.choose_option(tab, editor, "filter_value_unavailable", allow_dialog=True, commit=True)
+                async def value_choice(commit=None):
+                    return await in_popup("filter_value", choice_commit=commit)
+
+                await self.ui.choose_option(tab, value_choice, "filter_value_unavailable", allow_dialog=True, commit=True)
             else:
                 self.ui.require_point(field or popup, "filter value", allow_dialog=True)
                 if field.get("value") != value and not await self.ui.guarded_text(
-                        tab, base, field, value, editor, allow_dialog=True):
+                        tab, base, field, value, editor, allow_dialog=True, commit=True):
                     raise OperationError("filter_input_unconfirmed", "Verify the value in the filter popup.", "unknown")
             apply = await in_popup("filter_apply")
             point = self.ui.require_point(apply, "apply filter", allow_dialog=True)
         except OperationError as error:
             closed = False
             try:
-                cancel = await in_popup("filter_cancel")
-                if cancel.get("filter_scope") == filters["filterDialog"] and cancel.get("point"):
+                cancel, ready = await self.ui.wait(
+                    lambda: in_popup("filter_cancel"), lambda data: (
+                        data.get("filter_scope") == filters["filterDialog"] and data.get("point")) or
+                    (data["state"] == "ready" and data.get("dialog_ref") == filters["filterParent"]), seconds=0.65)
+                if ready and cancel.get("filter_scope") == filters["filterDialog"]:
                     await tab.click(cancel["point"])
-                    _, closed = await self.ui.wait(lambda: header(), lambda data: "column_name" in data, seconds=2)
+                    _, closed = await self.ui.wait(lambda: in_popup("filter_cancel"), lambda data: (
+                        data["state"] == "ready" and data.get("dialog_ref") == filters["filterParent"]), seconds=2)
+                else:
+                    closed = ready
             except OperationError:
                 pass
-            raise OperationError(error.details["code"], error.details["message"], error.details["outcome"],
-                                 candidates=error.details.get("candidates", []), popup_closed=closed) from error
+            raise OperationError.from_details({**error.details, "popup_closed": closed}) from error
         await tab.click(point)
-        return target["column_name"]
+        return target["column_name"], filters["filterDialog"]
 
     async def filter_grid(self, tab_id, grid_ref, filter):
         tab = self.ui.tab(tab_id)
@@ -543,6 +602,7 @@ class Grid:
             value = "" if value is None else str(value)
             before_rows = None
             previous_column = None
+            filter_dialog = None
             epoch = getattr(tab, "network_epoch", None)
 
             def rows_signature(data):
@@ -564,7 +624,7 @@ class Grid:
                     await tab.key("Enter")
             else:
                 prior = await self.read_once(tab, base, grid_ref, guard, 15)
-                column = await self.apply_column_filter(tab, base, grid_ref, guard, column, operator, value)
+                column, filter_dialog = await self.apply_column_filter(tab, base, grid_ref, guard, column, operator, value)
                 previous_column = next((item for item in prior["columns"] if item["name"] == column), None)
                 before_rows = rows_signature(prior)
             stable = None
@@ -587,8 +647,13 @@ class Grid:
                 stable = signature if observed else None
                 return done
 
-            result, done = await self.ui.wait(
-                lambda: self.ui.read(tab, base, "grid_read", ref=grid_ref, limit=15, **guard), applied, seconds=3)
+            async def read_after_dispatch():
+                data = await self.ui.read(tab, base, "grid_read", ref=grid_ref, limit=15, **guard)
+                if filter_dialog and data.get("dialog_ref") == filter_dialog and data["state"] == "manual_dialog":
+                    return {**data, "state": "filter_closing"}
+                return data
+
+            result, done = await self.ui.wait(read_after_dispatch, applied, seconds=3)
             if result and result["state"] in ("login_required", "unsaved_changes", "manual_dialog"):
                 return result
             if done and column is not None:
@@ -618,13 +683,21 @@ class Grid:
             if target.get("matches") == 1:
                 known_tabs = {candidate.target_id for candidate, _ in await tab.browser.targets()}
                 await tab.click(self.ui.require_point(target, "record link"))
-                return await self.wait_for_record(tab, base, before, known_tabs, key)
+                return await self.wait_for_record(tab, base, before, known_tabs, key, target.get("destination"))
             raise OperationError("grid_key_not_found", "The business key did not match the observed rows.",
-                                 coverage=target.get("coverage", "rendered_rows"))
+                                 coverage=target.get("coverage", "rendered_rows"),
+                                 **({"coverage_reason": target["coverage_reason"]} if target.get("coverage_reason") else {}))
 
-    async def wait_for_record(self, tab, base, before, known_tabs, key):
+    async def wait_for_record(self, tab, base, before, known_tabs, key, destination=None):
         deadline = asyncio.get_running_loop().time() + 8
         last = None
+
+        def verify(current):
+            aliases = self.key_aliases.get(current.get("screen_id"), {})
+            if destination and destination.get("screen_id") == current.get("screen_id"):
+                aliases = {**destination["mapping"], **aliases}
+            return self.record_result(current, key, aliases, before.get("context"))
+
         while asyncio.get_running_loop().time() < deadline:
             inventory = await tab.browser.targets()
             opened = [candidate for candidate, _ in inventory if candidate.target_id not in known_tabs
@@ -644,8 +717,7 @@ class Grid:
                                                     loaded, seconds=remaining, phase="record_tab_ready_ms")
                     current = await self.ui.snapshot(candidate, base)
                     if settled or loaded(current):
-                        return self.record_result(current, key, self.key_aliases.get(current.get("screen_id")),
-                                                  before.get("context"))
+                        return verify(current)
                     return {**current, "state": "record_navigation_unconfirmed", "requested_key": key}
             else:
                 last, _ = await self.ui.wait(lambda: self.ui.snapshot(tab, base),
@@ -656,7 +728,7 @@ class Grid:
                 if last and last["state"] == "ready" and not last["busy"] and (
                         last.get("record_ref") != before.get("record_ref")
                         or last.get("screen_id") != before["screen_id"]):
-                    return self.record_result(last, key, self.key_aliases.get(last.get("screen_id")), before.get("context"))
+                    return verify(last)
             await asyncio.sleep(0.25)
         return {**(last or before), "state": "record_navigation_unconfirmed", "requested_key": key}
 
@@ -681,4 +753,6 @@ class Grid:
         same_context = all(screen.get("context", {}).get(name) == value for name, value in (context or {}).items()
                            if value is not None)
         verified = same_context and bool(checked) and len(checked) == len(key) == len(observed)
-        return {**screen, "state": "opened" if verified else "record_context_unverified", "requested_key": key}
+        return {**screen, "state": "opened" if verified else "record_context_unverified", "requested_key": key,
+                "key_verification": "matched" if verified else "context_changed" if not same_context
+                else "field_mapping_or_value_unconfirmed"}

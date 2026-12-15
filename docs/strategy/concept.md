@@ -32,7 +32,7 @@ Layers 1 and 2 know nothing about layer 3 and nothing about specific business fo
 2. **Policy is data.** Which commands an agent may run, which keys identify a record, and which site and profile may be used are operator settings, not code.
 3. **Stop at the boundary, after the fallback.** Every specialized path has a general fallback inside the MCP: `read_visible` and `press_control` act on what is rendered in the active scope, with the same record, policy, and read-only guards. If the fallback cannot verify the target and the result either, the agent reports the gap. It does not look for another browser channel. The gap is recorded in the [backlog](backlog.md) and closed by generalizing a concept.
 3a. **A reading is not a conclusion until the page has settled.** Zero rows, an empty field, or an unchanged value right after navigation, an action, or a save can precede the data. Tools report such a state as loading, not as empty. The agent confirms it with `wait_for` or a second read.
-4. **Cost matters.** A result carries what the next decision needs. Detail is requested through a narrower read, not returned by default.
+4. **Cost matters.** A result carries what the next decision needs. Detail is requested through a narrower read, not returned by default. The backend applies `max_bytes` to the serialized structured result and reports when it has truncated the result.
 5. **Same contract for both clients.** Codex and Claude Code see identical tools, schemas, and result states.
 
 ## Testing the concept

@@ -5,7 +5,7 @@ import re
 
 
 SERVICE = "acumatica-site-mcp"
-VERSION = "0.6.3"
+VERSION = "0.6.4"
 CONTRACT_VERSION = 1
 MAX_MESSAGE = 1024 * 1024
 MAX_CALL_SECONDS = 120
@@ -18,8 +18,8 @@ class OperationError(Exception):
 
     @classmethod
     def from_details(cls, problem):
-        context = {key: problem[key] for key in ("fallback", "candidates", "dialog", "dialog_detail", "coverage",
-                    "popup_closed", "capability", "editor", "application_build")
+        context = {key: problem[key] for key in ("fallback", "candidates", "dialog", "dialog_detail", "coverage", "coverage_reason",
+                    "popup_closed", "capability", "editor", "application_build", "obstruction", "availability", "missing")
                    if key in problem and len(json_bytes(problem[key])) <= 16000}
         return cls(problem["code"], problem["message"], problem.get("outcome", "unknown"), **context)
 
@@ -115,15 +115,16 @@ TOOLS = {
         tool("sign_in_demo", "Sign in to the verified site and tenant on a test stand. Use a backend-local training profile or supply username, password and the expected base URL together. The password is typed into the verified login form only and is never returned or logged.",
              {"tab_id": TAB_ID, "profile": string(64), "tenant": string(256), "username": string(256),
               "password": string(4096), "expected_base_url": BASE_URL}, ("tab_id",), read_only=False),
-        tool("find_screen", "Search the signed-in Acumatica shell (the Search box) by ScreenID or by screen caption, for example query='Cost Projection'. A caption search lists the visible menu entries. With open=true the one exact caption match is clicked and its ScreenID is returned in opened_screen_id.",
+        tool("find_screen", "Search the signed-in Acumatica shell by ScreenID or screen caption. A caption search lists the visible menu entries. With open=true the one exact caption match is clicked and its ScreenID is returned in opened_screen_id.",
              {"tab_id": TAB_ID, "screen_id": SCREEN_QUERY, "query": string(128), "open": {"type": "boolean", "default": False},
               **BUDGET},
              ("tab_id",), read_only=False),
         tool("get_screen_help", "Open contextual Help for the current screen and list its sections. Supply a visible topic title to open it or close to dismiss inline Help.",
              {"tab_id": TAB_ID, "topic": string(256), "wait_ms": {"type": "integer", "minimum": 0, "maximum": 10000},
               "close": {"type": "boolean"}, **BUDGET}, ("tab_id",), read_only=False),
-        tool("open_screen", "Open a Modern UI screen by ScreenID. The result is a compact summary with a shared reference; use inspect_screen for controls or detail=full for the whole snapshot.",
+        tool("open_screen", "Open a Modern UI screen by ScreenID. Use refresh to reload. To explicitly discard changes, pass discard_changes=true with refresh and the current record_ref. Use inspect_screen for controls or detail=full for the whole snapshot.",
              {"tab_id": TAB_ID, "screen_id": SCREEN_ID, "refresh": {"type": "boolean", "default": False},
+              "discard_changes": {"type": "boolean"}, "record_ref": RECORD,
               "detail": {**string(7), "enum": ["summary", "full"], "default": "summary"}, **BUDGET},
              ("tab_id", "screen_id"), read_only=False),
         tool("inspect_screen", "Inspect the visible Modern UI. The result carries one shared reference (ref): a control reference is ref plus the control's name, view, or container. Supply a target to return only fields, grids, actions, or screen tabs.",
@@ -184,9 +185,9 @@ TOOLS = {
         tool("read_visible", "Fallback read: the rendered text and controls (kind, caption, name, enabled, value) of the active dialog, the screen, or one container. Use it when a specialized tool cannot show what is on the page.",
              {"tab_id": TAB_ID, "scope": {**string(9), "enum": ["screen", "dialog", "container"], "default": "screen"},
               "container": string(256), **BUDGET}, ("tab_id",)),
-        tool("press_control", "Fallback action: click one visible control of the active dialog or screen by its exact caption, optionally by role (button, link, tab, menuitem, checkbox) and container. It applies the same record, policy, and read-only guards as invoke_action. Verify the result with expect or a read.",
+        tool("press_control", "Fallback action: click a verified visible control. To dismiss an owned transient popup, use role=popup and its observed ref as the label. Standard record, policy, and read-only guards apply.",
              {"tab_id": TAB_ID, "screen_id": SCREEN_ID, "label": string(256),
-              "role": {**string(8), "enum": ["button", "link", "tab", "menuitem", "checkbox"]},
+              "role": {**string(8), "enum": ["button", "link", "tab", "menuitem", "checkbox", "popup"]},
               "container": string(256), "record_ref": RECORD, "screen_ref": CONTROL,
               "expect": object_schema({"field": string(256), "value": VALUE}, ("field", "value"))},
              ("tab_id", "screen_id", "label"), read_only=False, destructive=True),

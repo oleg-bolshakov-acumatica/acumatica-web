@@ -160,7 +160,7 @@ class FixtureModern(Modern):
                   "errors": [], "dirty": tab.dirty, "save_enabled": tab.dirty, "save_status": tab.save_status}
         point = lambda name: {"point": {"x": name, "y": 0}}
         if want == "text_guard_status":
-            return {"state": "observed", "delivered": True, "focused": True}
+            return {"state": "observed", "delivered": True, "focused": True, "committed": options.get("commit", False)}
         if tab.template_confirmation:
             common["dialog_detail"] = {"message": "Creation of the project based on the selected template may take time.",
                                        "actions": [{"name": "Proceed", "label": "Proceed", "enabled": True}]}

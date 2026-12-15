@@ -11,7 +11,7 @@ The site tools are interactive. They are never started by the agent on its own. 
 ## Rule
 
 1. Offer only when a live check would change a decision or remove a doubt. Say what it would read or do in one or two sentences. Offer once per task.
-2. Name the prerequisites: the user starts the backend (`web-proxy/Start.ps1` in a workspace), and a site is known. For a support request take the site from the request description. In every other case ask the user for the URL. Never guess a URL.
+2. The user starts the backend (`web-proxy/Start.ps1` in a workspace). Use the site identified by the task, or ask the user for the URL when the task does not identify it.
 3. Wait for an explicit yes. A request to analyze or test something is not a yes to a live check. A request that asks for the live work itself (for example "reproduce the steps of the request in the site") is already a yes: do not ask again.
 4. After a yes, work through this skill. For analysis (a support request or a bug) call `set_tab_mode(tab_id, "read_only")` first. Edit only when the task is testing and the user agreed to it.
 5. Report what was observed, cite `get_evidence`, and note what could not be verified.

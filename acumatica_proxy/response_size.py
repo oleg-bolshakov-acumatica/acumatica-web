@@ -1,4 +1,4 @@
-"""Fit the serialized result to a caller's response budget."""
+"""Apply the caller's byte limit to a serialized MCP result."""
 from copy import deepcopy
 
 from acumatica_contract import json_bytes

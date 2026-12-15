@@ -90,6 +90,8 @@ class Tab:
         self.dialog = None
         self.pending_dialog_reply = None
         self.unconfirmed_action = None
+        self.action_navigation = None
+        self.window_requests = 0
         self.active_filters = {}
         self.observed_dirty = None
         self.draft = None
@@ -145,17 +147,24 @@ class Tab:
         else:
             await self.key("Backspace")
 
+    async def type_masked_date(self, value):
+        if not value:
+            await self.key("Backspace")
+            return
+        punctuation = {"/": ("Slash", 191), "-": ("Minus", 189), ".": ("Period", 190),
+                       ":": ("Semicolon", 186), " ": ("Space", 32), "+": ("Equal", 187)}
+        for character in value:
+            code, virtual = punctuation.get(character, (f"Digit{character}", ord(character)))
+            event = {"key": character, "code": code, "windowsVirtualKeyCode": virtual}
+            await self.command("Input.dispatchKeyEvent", {**event, "type": "keyDown", "text": character})
+            await self.command("Input.dispatchKeyEvent", {**event, "type": "keyUp"})
+
     async def choose_native(self, point, index):
         await self.click(point)
         await self.key("Home")
         for _ in range(index):
             await self.key("ArrowDown")
         await self.key("Enter")
-
-    async def scroll(self, point, delta):
-        await self.command("Input.dispatchMouseEvent", {
-            "type": "mouseWheel", "deltaX": 0, "deltaY": delta, "x": point["x"], "y": point["y"],
-        })
 
     async def hover(self, point):
         await self.command("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": point["x"], "y": point["y"]})
@@ -201,9 +210,23 @@ class Browser:
         self.connect_lock = asyncio.Lock()
         self.inventory_lock = asyncio.Lock()
         self.input_lock = asyncio.Lock()
+        self.target_sequence = 0
+        self.target_events = {}
 
     def event(self, session, method, params):
-        if method == "Target.detachedFromTarget":
+        if method in {"Target.targetCreated", "Target.targetInfoChanged"}:
+            info = params.get("targetInfo", {})
+            target = info.get("targetId")
+            if target and info.get("type") == "page":
+                previous = self.target_events.get(target)
+                self.target_sequence += 1
+                self.target_events[target] = (previous[0] if previous else self.target_sequence, info)
+                if len(self.target_events) > 256:
+                    self.target_events.pop(next(iter(self.target_events)))
+                opener = self.tabs.get(info.get("openerId"))
+                if opener and opener.action_navigation:
+                    opener.notify_lifecycle()
+        elif method == "Target.detachedFromTarget":
             tab = next((tab for tab in self.tabs.values() if tab.session == params.get("sessionId")), None)
             if tab is not None:
                 tab.session = None
@@ -212,14 +235,18 @@ class Browser:
                 tab.network.clear()
                 tab.notify_lifecycle()
         elif method == "Target.targetDestroyed":
+            self.target_events.pop(params.get("targetId"), None)
             self.read_only_targets.discard(params.get("targetId"))
             tab = self.tabs.pop(params.get("targetId"), None)
             if tab is not None:
                 tab.notify_lifecycle()
-        elif method in ("Page.javascriptDialogOpening", "Page.javascriptDialogClosed", "Page.frameNavigated"):
+        elif method in ("Page.javascriptDialogOpening", "Page.javascriptDialogClosed", "Page.frameNavigated", "Page.windowOpen"):
             tab = next((tab for tab in self.tabs.values() if tab.session == session), None)
             if tab is not None:
-                if method == "Page.javascriptDialogOpening":
+                if method == "Page.windowOpen":
+                    tab.window_requests += 1
+                    tab.notify_lifecycle()
+                elif method == "Page.javascriptDialogOpening":
                     tab.dialog = params.get("type", "dialog")
                     tab.notify_lifecycle()
                 elif method == "Page.javascriptDialogClosed":
@@ -281,6 +308,7 @@ class Browser:
             if self.cdp is not None:
                 await self.cdp.close()
                 self.tabs.clear()
+                self.target_events.clear()
             if self.endpoint != endpoint:
                 self.read_only_targets.clear()
             self.state = "connecting"
@@ -332,6 +360,10 @@ class Browser:
                 tab.opener_id = info.get("openerId")
                 inventory.append((tab, info.get("url", "")))
             return inventory
+
+    def children_after(self, tab, sequence):
+        return [info for first, info in self.target_events.values()
+                if first > sequence and info.get("openerId") == tab.target_id]
 
     async def open_tab(self, url):
         async with self.inventory_lock:
