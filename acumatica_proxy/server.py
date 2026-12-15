@@ -12,7 +12,7 @@ from acumatica_contract import (
     CATALOG, CONTRACT_VERSION, MAX_CALL_SECONDS, MAX_MESSAGE, VERSION, OperationError,
     decode_json, envelope, json_bytes, validate_arguments,
 )
-from . import metrics
+from . import metrics, request_deadline
 from .evidence import Evidence
 from .response_size import fit
 
@@ -72,12 +72,14 @@ class Application:
         sample = {"cdp_calls": 0, "cdp_wait_ms": 0, "version_probes": 0}
         collect_metrics = self.include_metrics or REQUESTS.isEnabledFor(logging.DEBUG)
         token = metrics.current.set(sample if collect_metrics else None)
+        deadline = asyncio.get_running_loop().time() + timeout
+        deadline_token = request_deadline.set(deadline)
         start = perf_counter()
         try:
-            async with asyncio.timeout(timeout):
+            async with asyncio.timeout_at(deadline):
                 result = await self.operations[name](**args)
             if name != "get_evidence":
-                self.evidence.record(name, call, result)
+                self.evidence.record(name, call, result, duration_ms=round((perf_counter() - start) * 1000, 3))
             if collect_metrics:
                 metrics.elapsed("backend_ms", start)
                 sample["result_bytes"] = len(json_bytes(result))
@@ -97,12 +99,19 @@ class Application:
             fallback = FALLBACKS.get(name, {}).get(details["code"])
             if fallback and not args.get("visible_editor") and not args.get("editor_role"):
                 details = {**details, "fallback": fallback}
-            self.evidence.record(name, call, details)
+            duration = round((perf_counter() - start) * 1000, 3)
+            if self.include_metrics:
+                details = {**details, "metrics": {"backend_ms": duration, **{
+                    key: round(sample[key], 3) for key in ("cdp_calls", "cdp_wait_ms")}}}
+            self.evidence.record(name, call, details, duration_ms=duration)
             return envelope(request_id=request_id, error=details)
         except (TimeoutError, asyncio.CancelledError) as error:
             code = "timeout" if isinstance(error, TimeoutError) else "cancelled"
             details = OperationError(code, "The call ended before the operation returned.", "unknown").details
-            self.evidence.record(name, call, details)
+            duration = round((perf_counter() - start) * 1000, 3)
+            if self.include_metrics:
+                details["metrics"] = {"backend_ms": duration}
+            self.evidence.record(name, call, details, duration_ms=duration)
             return envelope(request_id=request_id, error=details)
         finally:
             if REQUESTS.isEnabledFor(logging.DEBUG):
@@ -110,6 +119,7 @@ class Application:
                                name, request_id, sample["cdp_calls"], sample["cdp_wait_ms"],
                                sample.get("ui_wait_ms", 0))
             metrics.current.reset(token)
+            request_deadline.reset(deadline_token)
             self.running.pop(request_id, None)
 
     async def get_status(self):

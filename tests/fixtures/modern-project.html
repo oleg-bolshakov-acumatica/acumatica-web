@@ -26,6 +26,35 @@
             const screenId = params.get("ScreenId") || "PM301000";
             document.body.dataset.screenId = screenId;
             if (params.get("FixtureTenant") === "B") document.body.dataset.tenant = "Tenant Beta";
+            if (params.has("FixtureScrollAction")) {
+                app.innerHTML = '<div class="top-bar-cont"><button data-cmd="Reveal">Reveal options</button></div>' +
+                    '<div data-screen-ready="true" style="height: 180vh"></div>';
+                app.querySelector("button").onclick = () => {
+                    app.insertAdjacentHTML("beforeend", '<section role="dialog" aria-label="Options">Options are visible</section>');
+                };
+                window.scrollTo(0, document.documentElement.scrollHeight);
+                return;
+            }
+            if (params.has("FixtureMaskedList")) {
+                app.innerHTML = '<qp-grid id="Items"><table role="grid" class="grid-content-table"><thead><tr><th role="columnheader" key="Source_Ref">Reference</th>' +
+                    '</tr></thead><tbody><tr><td><a class="grid-content-link">SHORT_</a></td></tr></tbody></table></qp-grid>';
+                const link = app.querySelector("a");
+                const card = "?ScreenId=AA100001&FixtureMaskedCard=1";
+                const padding = "&Ref=SHORT_%20%20";
+                if (params.get("FixtureMaskedList") === "href") link.href = card + padding;
+                else link.onclick = () => {
+                    app.replaceChildren();
+                    const address = params.get("FixtureMaskedList") === "addressed" ? padding : "";
+                    setTimeout(() => { location.href = card + address; }, 220);
+                };
+                return;
+            }
+            if (params.has("FixtureMaskedCard")) {
+                app.innerHTML = '<qp-field element="edHeader-Ref" data-record-key="true">' +
+                    '<label for="maskedRef">Reference</label><div class="qp-selector edit-mode">' +
+                    '<input id="maskedRef" value="SHORT____"></div></qp-field>';
+                return;
+            }
             if (params.has("FixtureFeature")) {
                 renderFeature();
                 return;
@@ -77,7 +106,7 @@
                 '<button data-cmd="Save">Save</button></div>' +
                 '<section data-container="Project_form" ' + (draft ? 'data-record-state="new"' : '') + '>' +
                 '<qp-fieldset id="formSlotA">' +
-                '<qp-field element="edProject-ContractCD"><label for="projectCode">Project ID</label>' +
+                '<qp-field element="edProject-ContractCD" data-record-key="true"><label for="projectCode">Project ID</label>' +
                 '<input id="projectCode" maxlength="12" value="' + safe("id") + '"></qp-field>' +
                 '<qp-field element="edProject-TemplateID" data-selected-key="' + safe("template") + '">' +
                 '<label for="template">Project Template</label>' +
@@ -134,6 +163,10 @@
                 }, 240);
                 search.onkeydown = event => {
                     if (event.key === "Enter") render(["STANDARD", "TRAINING"].filter(key => key.includes(search.value)));
+                };
+                if (new URL(location.href).searchParams.has("FixtureSearchOnInput")) search.oninput = () => {
+                    render(["STANDARD", "TRAINING"].filter(key => key === search.value));
+                    results.querySelector("button")?.focus();
                 };
             };
             save.onclick = () => {

@@ -1,4 +1,6 @@
 import asyncio
+from contextlib import nullcontext
+from collections import deque
 import json
 import logging
 import os
@@ -78,6 +80,28 @@ def disable_save_prompts(user_data):
         temporary.unlink(missing_ok=True)
 
 
+class InputLock:
+    """Keep cooperating tabs from interleaving one user's gestures."""
+
+    def __init__(self):
+        self.lock = asyncio.Lock()
+        self.owner = None
+        self.depth = 0
+
+    async def __aenter__(self):
+        task = asyncio.current_task()
+        if self.owner is not task:
+            await self.lock.acquire()
+            self.owner = task
+        self.depth += 1
+
+    async def __aexit__(self, *_error):
+        self.depth -= 1
+        if not self.depth:
+            self.owner = None
+            self.lock.release()
+
+
 class Tab:
     def __init__(self, browser, target_id):
         self.browser, self.target_id = browser, target_id
@@ -87,25 +111,36 @@ class Tab:
         self.url = None
         self.site = None
         self.opener_id = None
+        self.related_base = None
         self.dialog = None
         self.pending_dialog_reply = None
         self.unconfirmed_action = None
         self.action_navigation = None
+        self.record_link = None
         self.window_requests = 0
         self.active_filters = {}
         self.observed_dirty = None
+        self.tracked_edits = None
         self.draft = None
         self.lookup = None
         self.world = None
         self.network_enabled = False
         self.network = set()
         self.network_epoch = 0
+        self.network_completed = 0
+        self.network_failed = 0
+        self.client_errors = deque(maxlen=8)
+        self.client_error_epoch = 0
         self.navigation_epoch = 0
         self.lifecycle = asyncio.Event()
 
     def notify_lifecycle(self):
         notice, self.lifecycle = self.lifecycle, asyncio.Event()
         notice.set()
+
+    @property
+    def input_lock(self):
+        return self.browser.input_lock
 
     async def command(self, method, params=None):
         if self.browser.tabs.get(self.target_id) is not self:
@@ -116,30 +151,29 @@ class Tab:
             })
             self.session = response["sessionId"]
             await self.browser.cdp.call("Page.enable", session=self.session)
-        return await self.browser.cdp.call(method, params, session=self.session)
+        input_method = method.startswith("Input.") or method == "Page.bringToFront"
+        async with self.input_lock if input_method else nullcontext():
+            return await self.browser.cdp.call(method, params, session=self.session)
 
     async def click(self, point, *, count=1):
         coordinates = {axis: point[axis] for axis in ("x", "y")}
-        for click_count in range(1, count + 1):
-            for kind in ("mousePressed", "mouseReleased"):
-                await self.command("Input.dispatchMouseEvent", {
-                    "type": kind, "button": "left", "clickCount": click_count, **coordinates,
-                })
+        async with self.input_lock:
+            for click_count in range(1, count + 1):
+                for kind in ("mousePressed", "mouseReleased"):
+                    await self.command("Input.dispatchMouseEvent", {
+                        "type": kind, "button": "left", "clickCount": click_count, **coordinates,
+                    })
 
     async def key(self, key, *, modifiers=0):
         code = f"Key{key.upper()}" if len(key) == 1 else key
         virtual = ord(key.upper()) if len(key) == 1 else KEY_CODES[key]
-        for kind in ("rawKeyDown", "keyUp"):
-            event = {"type": kind, "key": key, "code": code, "modifiers": modifiers,
-                     "windowsVirtualKeyCode": virtual}
-            if kind == "rawKeyDown" and key == "a" and modifiers == 2:
-                event["commands"] = ["selectAll"]
-            await self.command("Input.dispatchKeyEvent", event)
-
-    async def enter_text(self, point, value):
-        await self.click(point)
-        await self.key("a", modifiers=2)
-        await self.replace_text(value)
+        async with self.input_lock:
+            for kind in ("rawKeyDown", "keyUp"):
+                event = {"type": kind, "key": key, "code": code, "modifiers": modifiers,
+                         "windowsVirtualKeyCode": virtual}
+                if kind == "rawKeyDown" and key == "a" and modifiers == 2:
+                    event["commands"] = ["selectAll"]
+                await self.command("Input.dispatchKeyEvent", event)
 
     async def replace_text(self, value):
         if value:
@@ -159,12 +193,19 @@ class Tab:
             await self.command("Input.dispatchKeyEvent", {**event, "type": "keyDown", "text": character})
             await self.command("Input.dispatchKeyEvent", {**event, "type": "keyUp"})
 
-    async def choose_native(self, point, index):
-        await self.click(point)
-        await self.key("Home")
-        for _ in range(index):
-            await self.key("ArrowDown")
-        await self.key("Enter")
+    async def choose_native(self, point, index, verify):
+        async with self.input_lock:
+            await self.click(point)
+            if not await verify():
+                raise OperationError("choice_focus_unconfirmed", "The intended choice did not retain focus.")
+            await self.key("Home")
+            for _ in range(index):
+                if not await verify():
+                    raise OperationError("choice_focus_unconfirmed", "The intended choice lost focus.", "unknown")
+                await self.key("ArrowDown")
+            if not await verify():
+                raise OperationError("choice_focus_unconfirmed", "The intended choice lost focus.", "unknown")
+            await self.key("Enter")
 
     async def hover(self, point):
         await self.command("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": point["x"], "y": point["y"]})
@@ -172,6 +213,7 @@ class Tab:
     async def observe_network(self):
         if not self.network_enabled:
             await self.command("Network.enable")
+            await self.command("Runtime.enable")
             self.network_enabled = True
 
     async def evaluate(self, expression, *, origin=None):
@@ -207,17 +249,33 @@ class Browser:
         self.unconfirmed_connection = None
         self.tabs = {}
         self.read_only_targets = set()
+        self.openers = {}
         self.connect_lock = asyncio.Lock()
         self.inventory_lock = asyncio.Lock()
-        self.input_lock = asyncio.Lock()
+        self.input_lock = InputLock()
         self.target_sequence = 0
         self.target_events = {}
+
+    def restrict_tab(self, target_id):
+        pending = [target_id]
+        while pending:
+            target = pending.pop()
+            if target not in self.read_only_targets:
+                self.read_only_targets.add(target)
+                pending.extend(child for child, parent in self.openers.items() if parent == target)
+
+    def observe_opener(self, target, info):
+        if opener := info.get("openerId"):
+            self.openers[target] = opener
+            if opener in self.read_only_targets:
+                self.restrict_tab(target)
 
     def event(self, session, method, params):
         if method in {"Target.targetCreated", "Target.targetInfoChanged"}:
             info = params.get("targetInfo", {})
             target = info.get("targetId")
             if target and info.get("type") == "page":
+                self.observe_opener(target, info)
                 previous = self.target_events.get(target)
                 self.target_sequence += 1
                 self.target_events[target] = (previous[0] if previous else self.target_sequence, info)
@@ -233,14 +291,17 @@ class Browser:
                 tab.world = None
                 tab.network_enabled = False
                 tab.network.clear()
+                tab.record_link = None
                 tab.notify_lifecycle()
         elif method == "Target.targetDestroyed":
             self.target_events.pop(params.get("targetId"), None)
             self.read_only_targets.discard(params.get("targetId"))
+            self.openers.pop(params.get("targetId"), None)
             tab = self.tabs.pop(params.get("targetId"), None)
             if tab is not None:
                 tab.notify_lifecycle()
-        elif method in ("Page.javascriptDialogOpening", "Page.javascriptDialogClosed", "Page.frameNavigated", "Page.windowOpen"):
+        elif method in ("Page.javascriptDialogOpening", "Page.javascriptDialogClosed", "Page.frameNavigated",
+                        "Page.navigatedWithinDocument", "Page.windowOpen"):
             tab = next((tab for tab in self.tabs.values() if tab.session == session), None)
             if tab is not None:
                 if method == "Page.windowOpen":
@@ -252,27 +313,50 @@ class Browser:
                 elif method == "Page.javascriptDialogClosed":
                     tab.dialog = None
                     tab.notify_lifecycle()
+                elif method == "Page.navigatedWithinDocument":
+                    tab.record_link = None
+                    tab.notify_lifecycle()
                 elif not params.get("frame", {}).get("parentId"):
                     tab.navigation_epoch += 1
                     tab.site = None
                     tab.active_filters.clear()
                     tab.observed_dirty = None
+                    tab.tracked_edits = None
+                    tab.record_link = None
                     tab.draft = None
                     tab.lookup = None
                     tab.world = None
                     tab.network.clear()
+                    tab.client_errors.clear()
                     tab.notify_lifecycle()
+        elif method == "Runtime.exceptionThrown":
+            tab = next((tab for tab in self.tabs.values() if tab.session == session), None)
+            if tab is not None:
+                details = params.get("exceptionDetails", {})
+                name = (details.get("exception") or {}).get("className", "")
+                tab.client_error_epoch += 1
+                tab.client_errors.append({
+                    "sequence": tab.client_error_epoch,
+                    "kind": name if isinstance(name, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9]{0,39}", name)
+                    else "JavaScriptError",
+                })
         elif method in ("Network.requestWillBeSent", "Network.loadingFinished", "Network.loadingFailed"):
             tab = next((tab for tab in self.tabs.values() if tab.session == session), None)
             if tab is not None:
                 request_id = params.get("requestId")
                 if method == "Network.requestWillBeSent":
                     request = params.get("request", {})
-                    if (tab.site and params.get("type") in ("XHR", "Fetch") and
-                            request.get("method") == "POST" and request.get("url", "").startswith(tab.site["base_url"])):
+                    base = (tab.site or {}).get("base_url") or (tab.record_link or {}).get("base")
+                    if (base and params.get("type") in ("XHR", "Fetch") and request.get("method") == "POST"
+                            and request.get("url", "").startswith(base)):
                         tab.network.add(request_id)
                         tab.network_epoch += 1
                 else:
+                    if request_id in tab.network:
+                        if method == "Network.loadingFinished":
+                            tab.network_completed += 1
+                        else:
+                            tab.network_failed += 1
                     tab.network.discard(request_id)
 
     def status(self):
@@ -311,6 +395,7 @@ class Browser:
                 self.target_events.clear()
             if self.endpoint != endpoint:
                 self.read_only_targets.clear()
+                self.openers.clear()
             self.state = "connecting"
             try:
                 async with asyncio.timeout(timeout):
@@ -352,7 +437,8 @@ class Browser:
             response = await self.cdp.call("Target.getTargets")
             targets = {info["targetId"]: info for info in response["targetInfos"]
                        if info["type"] == "page"}
-            self.read_only_targets.intersection_update(targets)
+            for key, info in targets.items():
+                self.observe_opener(key, info)
             self.tabs = {key: tab for key, tab in self.tabs.items() if key in targets}
             inventory = []
             for key, info in targets.items():

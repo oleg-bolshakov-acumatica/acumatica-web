@@ -1,8 +1,9 @@
-((base, task) => {
+((base, task, options, textInput) => {
     const root = new URL(base);
     const visible = (el) => el && el.getClientRects().length && getComputedStyle(el).visibility === "visible";
     const sameSite = (url) => url.origin === root.origin && url.pathname.startsWith(root.pathname);
     if (!sameSite(location)) return {state: "external_sign_in"};
+    if (task === "text_guard_status") return textInput.status(options);
 
     const password = document.querySelector('input[type="password"][id$="txtPass"]');
     const user = document.querySelector('input[id$="txtUser"]');
@@ -43,6 +44,7 @@
     const rect = el.getBoundingClientRect();
     const x = rect.x + rect.width / 2, y = rect.y + rect.height / 2;
     return el.contains(document.elementFromPoint(x, y)) ?
-        {...login, point: {x, y}, ...(task === "tenant" ? {control: secure ? "text" : "select"} : {})}
+        {...login, point: {x, y}, ...textInput.inspect(el, options.text_check, [document]),
+            ...(task === "tenant" ? {control: secure ? "text" : "select"} : {})}
         : {state: "login_control_unavailable"};
 })

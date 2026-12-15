@@ -129,6 +129,14 @@ class FixtureTab:
     async def replace_text(self, value):
         await self.enter_text({"x": self.focused_input}, value)
 
+    async def login_observation(self, tab, base, task="observe", **options):
+        if task == "text_guard_status":
+            return {"state": "observed", "delivered": True, "focused": True}
+        check = options.get("text_check") or {}
+        focused = self.focused_input == task and check.get("editor_ref") == task
+        return {"state": "ready", "tenants": [], "needs_tenant": False, "point": {"x": task, "y": 0},
+                "editor_ref": task, "focused": focused, "armed": focused and bool(check.get("arm"))}
+
 
 class FixtureSites:
     def __init__(self, tab):
@@ -194,9 +202,13 @@ class FixtureModern(Modern):
             if tab.lookup_search:
                 keys = [key for key in keys if key == tab.lookup_search]
             count = (2 if tab.duplicate else 1) if options.get("key") in keys else 0
+            check = options.get("text_check") or {}
+            focused = tab.focused_input == "lookup_search" and check.get("editor_ref") == "lookup_search"
             return {**common, **point("template"), "lookup_present": True, "keys": keys, "matches": count,
                     "rows_state": "rendered" if keys else "empty", "search_value": tab.lookup_search,
-                    "search_point": point("lookup_search")["point"]}
+                    "search_point": point("lookup_search")["point"],
+                    "search_target": {**point("lookup_search"), "editor_ref": "lookup_search", "focused": focused,
+                                      "armed": focused and bool(check.get("arm"))}}
         if want == "screen_tab":
             name = options["name"]
             selected = name == tab.section
@@ -364,6 +376,18 @@ class ModernWorkflowTests(unittest.TestCase):
                          "record_context_unverified")
         self.assertEqual(Grid.record_result(invoice, {"ARRefNbr": "AR101011", "DocType": "Invoice"}, aliases)["state"],
                          "record_context_unverified")
+        requested = {"ARRefNbr": "AR101010"}
+        route = [["RefNbr", "AR101010"], ["DocType", "Invoice"]]
+        self.assertEqual(Grid.record_result(invoice, requested, {"ARRefNbr": "RefNbr"}, route_keys=route)["state"],
+                         "opened")
+        self.assertEqual(Grid.record_result(invoice, requested, aliases,
+                                           route_keys=[["Unrelated", "Invoice"]])["state"],
+                         "record_context_unverified")
+        self.assertEqual(Grid.record_result(invoice, requested, aliases,
+                                           route_keys=[*route, ["Document.DocType", "DebitAdj"]])["state"],
+                         "record_context_unverified")
+        self.assertEqual(Grid.record_result(invoice, requested, aliases, {"tenant": "Other"}, route_keys=route)["state"],
+                         "record_context_unverified")
 
     def test_reconciles_save_after_an_interrupted_reply_without_repeating(self):
         self.tab.mode = "form"
@@ -409,15 +433,11 @@ class LoginGuardTests(unittest.IsolatedAsyncioTestCase):
         tab = FixtureTab()
         tab.site.update(login_state="login_required", tenant=None)
 
-        async def evaluate(expression):
-            task = expression.rsplit(", ", 1)[-1].rstrip(")").strip('"')
-            return {"state": "ready", "tenants": [], "needs_tenant": False, "point": {"x": task, "y": 0}}
-
-        tab.evaluate = evaluate
         config = SimpleNamespace(data={"training_profiles": {"admin": {
             "base_url": BASE, "username": "admin", "password_file": "fixture",
         }}}, local_path=Path)
         training = Training(FixtureSites(tab), config)
+        training.observe = tab.login_observation
         training.password = lambda _: "synthetic-password"
         result = await training.sign_in_demo(tab.id)
         self.assertEqual(result["state"], "signed_in")
@@ -447,13 +467,10 @@ class InlineCredentialTests(unittest.IsolatedAsyncioTestCase):
         tab = FixtureTab()
         tab.site.update(login_state="login_required", tenant=None)
 
-        async def evaluate(expression):
-            task = expression.rsplit(", ", 1)[-1].rstrip(")").strip('"')
-            return {"state": "ready", "tenants": [], "needs_tenant": False, "point": {"x": task, "y": 0}}
-
-        tab.evaluate = evaluate
         config = SimpleNamespace(data=data, local_path=Path)
-        return tab, Training(FixtureSites(tab), config)
+        training = Training(FixtureSites(tab), config)
+        training.observe = tab.login_observation
+        return tab, training
 
     async def test_call_level_login_works_without_a_profile_and_is_not_returned(self):
         tab, training = self.training()
@@ -474,12 +491,12 @@ class InlineCredentialTests(unittest.IsolatedAsyncioTestCase):
     async def test_call_level_login_returns_tenants_before_entering_credentials(self):
         tab, training = self.training()
 
-        async def evaluate(_):
+        async def observe(*_args, **_options):
             return {"state": "ready", "needs_tenant": True, "choices": [
                 {"name": "Demo East", "key": "1"}, {"name": "Demo West", "key": "2"},
             ]}
 
-        tab.evaluate = evaluate
+        training.observe = observe
         result = await training.sign_in_demo(tab.id, username="fixture-user", password="fixture-secret",
                                              expected_base_url=BASE)
         self.assertEqual(result["state"], "training_tenant_required")

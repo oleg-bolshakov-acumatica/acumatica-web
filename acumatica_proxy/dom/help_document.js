@@ -15,7 +15,8 @@
         (page !== document ? page.body : null);
     if (!root?.innerText.trim()) return {};
     const text = (element, limit) => (element?.innerText || "").trim().slice(0, limit);
-    const headings = [...root.querySelectorAll("h1,h2,h3,h4")].filter(element => element.checkVisibility());
+    const headings = [...root.querySelectorAll("h1,h2,h3,h4")].filter(element => element.checkVisibility() &&
+        !element.closest("nav, time, [data-reading-time], .reading-time"));
     const matches = topic ? headings.filter(heading => text(heading, 256).toLowerCase() === topic.trim().toLowerCase()) : [];
     if (matches.length === 1) {
         const heading = matches[0];
@@ -26,6 +27,8 @@
         }
         return {state: "section_observed", title: text(heading, 256), excerpt: parts.join("\n").slice(0, 1600)};
     }
-    return {title: text(headings[0], 256) || page.title.slice(0, 256), excerpt: text(root, 1200),
+    const title = text(headings.find(el => el.tagName === "H1") || headings[0], 256) || page.title.slice(0, 256);
+    if (matches.length > 1) return {state: "help_topic_ambiguous", title};
+    return {title, excerpt: text(root, 1200),
         sections: headings.slice(1, 21).map(heading => ({title: text(heading, 256), url: null}))};
 })

@@ -15,12 +15,12 @@ class Evidence:
     def name(reference):
         return reference.get("name") or reference.get("label") if isinstance(reference, dict) else None
 
-    def record(self, tool, args, outcome):
+    def record(self, tool, args, outcome, *, duration_ms=None):
         """Log one finished call. outcome is a result or error mapping."""
         self.sequence += 1
         entry = {"seq": self.sequence, "at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "tool": tool,
                  "tab_id": args.get("tab_id"), "state": outcome.get("state") or outcome.get("code") or "ok",
-                 "outcome": outcome.get("outcome")}
+                 "outcome": outcome.get("outcome"), "backend_ms": duration_ms}
         target = {name: args[name] for name in TARGETS if args.get(name) is not None}
         for ref in ("field_ref", "grid_ref"):
             if self.name(args.get(ref)):

@@ -172,6 +172,8 @@ class Diagnostics:
         work = self.ui.pending_client_work(tab, screen)
         if work:
             output["pending_client_work"] = work
+        if getattr(tab, "client_errors", None):
+            output["client_errors"] = list(tab.client_errors)
         sections = {"operation": lambda: self.get_operation_status(tab_id),
                     "versions": lambda: self.ui.sites.get_site_info(tab_id)}
         if include_trace:

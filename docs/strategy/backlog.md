@@ -131,6 +131,12 @@ Add a finding with an ID, the level, and a status. Move an item to done only aft
 
 The Cost Projection and project billing retests confirmed the focus fix, posting-level choices, paged reads, Help follow-up, and command dispatch evidence. The next work addresses unconfirmed date commits, popup recovery, blank and draft form states, virtual grids, validation attribution, and linked-record transitions. The WIP release hit an inactive financial period on the test stand. [Remediation plan and acceptance checks](../implementation/workspace-0.6.3-feedback-plan.md)
 
+## Comprehensive S6 feedback on 0.6.4
+
+The two-run test exposed wrong-editor input, incomplete record identities, a writable child of a read-only tab, lost edits after Save, incomplete grid coverage, unsupported inline selectors and choices, and blocked dialog recovery. S6 also identified places where skill instructions can reduce repeated attempts and clarify what tool results prove. The plan records the fix sequence, evidence gaps, skill changes, and acceptance checks. [S6 remediation plan](../implementation/workspace-0.6.4-s6-remediation-plan.md)
+
+The post-remediation review prioritizes identity proof after Primary List navigation and live Save verification over lower-impact grid and metadata findings. The follow-up plan records the limits, workarounds, and backend handoff for both clients. [S6 review work plan](../implementation/workspace-0.6.4-s6-review-plan.md)
+
 ## Technical review of 0.5.1
 
 Reviewed `5fbe7c9..b58aac8` against the [concept](concept.md) and [project contract](../../AGENTS.md). Both clients use the same Python facade and tool catalog. Chrome and DOM interaction stay in the backend. The old per-screen action table, project key defaults and template-specific dialog reply have been removed. Keep that separation when addressing the findings below.

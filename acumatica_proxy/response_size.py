@@ -28,6 +28,8 @@ def mark_rows(result):
         if result["coverage"] in {"requested_range", "page"}:
             result["coverage"] = "rendered_rows"
         result["coverage_reason"] = "response_budget"
+    if "more_rows" in result:
+        result["more_rows"] = True
     if not result["rows"]:
         result["empty_confirmed"] = False
 
@@ -48,10 +50,20 @@ def fit(result, max_bytes):
         owner[key] = value[:len(value) // 2]
         if key == "rows":
             mark_rows(owner)
-    summary = {"state": "response_truncated", "truncated": True, "response_budget": budget}
+        if key == "grids":
+            owner["omitted_grids"] = owner.get("omitted_grids", 0) + len(value) - len(owner[key])
+    summary = {**{key: result[key] for key in ("tab_id", "state", "outcome", "code", "condition") if key in result},
+               "truncated": True, "response_budget": budget}
+    summary.setdefault("state", "response_truncated")
     if "rows" in result:
         summary.update(rows=[], columns=[], empty_confirmed=False, coverage="rendered_rows",
                        coverage_reason="response_budget")
     if "metrics" in result:
         summary["metrics"] = result["metrics"]
+    for key in ("record_ref", "ref"):
+        if key in result:
+            if size({**summary, key: result[key]}) + 32 <= max_bytes:
+                summary[key] = result[key]
+            else:
+                summary["reference_omitted"] = True
     return summary, True

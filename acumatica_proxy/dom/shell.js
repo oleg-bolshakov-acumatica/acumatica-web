@@ -1,4 +1,4 @@
-((options) => {
+((options, textInput) => {
     const root = new URL(options.base);
     const inside = (url) => url.origin === root.origin && url.pathname.startsWith(root.pathname);
     if (!inside(location)) return {state: "tab_site_changed"};
@@ -93,7 +93,8 @@
                 const helpDoc = element.contentDocument;
                 if (!helpDoc || !(["about:blank", "about:srcdoc"].includes(helpDoc.URL) ||
                     inside(new URL(helpDoc.URL)))) continue;
-                article = helpDoc.querySelector("article, main, .screen-help") || helpDoc.body;
+                article = helpDoc.querySelector(".wiki-article-content, article, .screen-help") ||
+                    helpDoc.querySelector("main") || helpDoc.body;
                 links = all(article, "a[href]").filter(el => text(el));
                 if (article?.innerText.trim()) break;
             } catch {
@@ -129,14 +130,17 @@
                 return null;
             }
         };
-        const headings = all(article, "h1,h2,h3,h4");
+        const headings = all(article, "h1,h2,h3,h4")
+            .filter(el => !el.closest("nav, time, [data-reading-time], .reading-time"));
         const pageAddress = new URL(article.ownerDocument.URL);
         const excerpt = article.innerText.trim().slice(0, 1200);
         let contentHash = 0;
         for (const char of pageAddress.href + "\n" + excerpt) contentHash = (contentHash * 31 + char.charCodeAt(0)) | 0;
         const article_revision = (contentHash >>> 0).toString(36);
         const match = (el) => options.topic && caption(el) === options.topic.trim().toLowerCase();
-        const heading = one(headings.filter(match));
+        const matched = headings.filter(match);
+        const heading = one(matched);
+        if (matched.length > 1) return {state: "help_topic_ambiguous", close};
         if (heading) {
             heading.scrollIntoView({block: "nearest", behavior: "instant"});
             const parts = [];
@@ -150,17 +154,19 @@
         const link = one(choices);
         return {state: options.topic ? choices.length > 1 ? "help_topic_ambiguous" :
             link ? "help_topic_found" : "help_topic_unavailable" : "help_observed",
-            title: text(headings[0]).slice(0, 256), excerpt, article_revision,
+            title: text(headings.find(el => el.tagName === "H1") || headings[0]).slice(0, 256), excerpt, article_revision,
             sections: [...links.map(el => ({title: text(el).slice(0, 256), url: safeUrl(el)})),
                 ...headings.slice(1).map(el => ({title: text(el).slice(0, 256), url: null}))].slice(0, 20),
             topic_point: point(link), topic_url: link ? safeUrl(link) : null, close};
     }
 
+    if (options.mode === "text_guard_status") return textInput.status(options);
     const input = one(all(document, "#searchInput"));
     if (!input || input.disabled) return {state: "search_unavailable"};
     if (options.mode === "search_input") {
         if (dialogs.length) return {state: "manual_dialog"};
         return {state: "ready", point: point(input), has_value: Boolean(input.value),
+            ...textInput.inspect(input, options.text_check, [document]),
             own_query: input.value.trim().toUpperCase() === options.screen};
     }
     const area = one(all(document, "#rightColumn"));
@@ -184,8 +190,13 @@
         const prefix = label.match(/^([A-Z]{2}[A-Z0-9]{6})\s+[–-]\s+/i);
         const path = linked && inside(linked) ? linked.pathname.match(/(?:^|\/)([A-Za-z]{2}\d{4}[A-Za-z0-9]{2})(?:\.aspx)?$/)?.[1] : null;
         const code = el.getAttribute("data-screen-id") || el.getAttribute("data-screenid") || query || path || prefix?.[1];
+        const owner = el.closest("[data-workspace], [data-category]");
+        const workspace = el.getAttribute("data-workspace") || owner?.getAttribute("data-workspace");
+        const category = el.getAttribute("data-category") || owner?.getAttribute("data-category");
         return {screen_id: /^[A-Z]{2}[A-Z0-9]{6}$/i.test(code || "") ? code.toUpperCase() : null,
-            caption: prefix ? label.slice(prefix[0].length) : label};
+            caption: prefix ? label.slice(prefix[0].length) : label,
+            ...(workspace ? {workspace: workspace.slice(0, 128)} : {}),
+            ...(category ? {category: category.slice(0, 128)} : {})};
     };
     const complete = links.length <= 2000;
     const entries = links.slice(0, 2000).map(el => ({el, ...describe(el)}));
@@ -194,6 +205,6 @@
     const selected = exact.length ? exact : entries;
     return {state: empty ? "not_found" : links.length ? "observed" : "search_waiting",
         exact_count: complete ? exact.length : null, result_count: links.length, truncated: selected.length > 12 || !complete,
-        results: selected.slice(0, 12).map(({el, screen_id, caption}) => ({screen_id, caption,
+        results: selected.slice(0, 12).map(({el, ...entry}) => ({...entry,
             point: options.want_point && complete && exact.length === 1 && el === exact[0].el ? point(el) : null}))};
 })

@@ -8,8 +8,8 @@
   - An empty list is a valid result: report `rows: 0` and the coverage.
   - Opening the form's ScreenID directly with `open_screen` can also land on the list or on a blank form. Check `screen_kind` and `form` in the result.
 - **Generic Inquiry in place of a form.** A Generic Inquiry is a grid. It has no key or Save. Filter it and read rows. Open a row's link with `open_record` when the row has one.
-- **Record links open a tab.** A row link can open the record in a new browser tab. The result carries the `tab_id` of the opened tab. Continue in that tab.
+- **Record links.** A row link can open the card in the same tab or in a child tab. Use the reported `tab_id`. Verify the full key, business context, and effective `tab_mode` before continuing. On `record_navigation_unconfirmed`, keep that tab and run one bounded `wait_for(field_value)` for the exact key. If the card still lacks a verified reference, use a previously verified record address or another observed record-navigation control. Keep analysis tabs read-only.
 - **Screen tabs.** Only the active tab's fields and grids are rendered. Select the tab before reading what it holds, or use `read_record` with the tab names.
 - **Reference after navigation.** A control reference holds the record key. After the record changes, take a new `ref` from `inspect_screen` or the last result.
 - **Dialogs and selectors.** A lookup opens a selector dialog. Answer it through `select_lookup`. Another dialog needs `invoke_action(scope="dialog")`.
-- **Reload.** `open_screen` with `refresh=true` reloads the current record. Use it to confirm a save.
+- **Reload.** `open_screen` with `refresh=true` reloads the current record. Use its current `record_ref` to guard the target when you have one. If a form has no Insert command, consult its Help for the supported creation method.

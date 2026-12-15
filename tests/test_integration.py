@@ -431,7 +431,7 @@ class ProcessTests(unittest.TestCase):
             self.assertEqual(result["state"], "verified")
             self.assertEqual(result["template"], "TRAINING")
             self.assertEqual(result["record"]["key"], {"Project.ContractCD": "MCP0001"})
-            opened = facade.tool("open_site", url=base + "Main?ScreenId=PM301000&FixtureAutomaticID=1")
+            opened = facade.tool("open_site", url=base + "Main?ScreenId=PM301000&FixtureAutomaticID=1&FixtureSearchOnInput=1")
             args.tab_id = opened["tab_id"]
             args.project_id = None
             generated = create_project(facade, args)
@@ -451,12 +451,32 @@ class ProcessTests(unittest.TestCase):
         self.start_chrome(profile, base + "Main?ScreenId=PM301000&FixtureCard=1")
         self.backend()
         with StdioSession(self.config_path) as facade:
-            tab_id = facade.tool("list_sites")["sites"][0]["tab_id"]
+            tab_id = next(item["tab_id"] for item in facade.tool("list_sites")["sites"] if item["base_url"] == base)
             snapshot = facade.tool("inspect_screen", tab_id=tab_id,
                                    target={"kind": "fields", "name": "Description", "limit": 1})
             self.assertEqual(snapshot["record_ref"]["key"], {"Project.ContractCD": "MCP0001"})
             self.assertEqual(snapshot["fields"][0]["editor_kind"], "text")
             self.assertEqual(snapshot["actions"], [])
+            offscreen = facade.tool("open_site", url=base + "Main?ScreenId=AA100002&FixtureScrollAction=1")["tab_id"]
+            toolbar = facade.tool("inspect_screen", tab_id=offscreen, target={"kind": "actions", "name": "Reveal"})
+            self.assertEqual([action["name"] for action in toolbar["actions"]], ["Reveal"])
+            reveal = facade.tool("invoke_action", tab_id=offscreen, screen_id="AA100002", command="Reveal",
+                                 screen_ref=toolbar["ref"])
+            self.assertEqual((reveal["state"], reveal["dialog"]), ("observed_transition", "Options"))
+            for path in ("opaque", "addressed", "href"):
+                masked = facade.tool("open_site", url=base + f"Main?ScreenId=AA100000&FixtureMaskedList={path}")["tab_id"]
+                facade.tool("set_tab_mode", tab_id=masked, mode="read_only")
+                source = facade.tool("inspect_screen", tab_id=masked, target={"kind": "grids", "name": "Items"})
+                grid = source["grids"][0]
+                grid_ref = {**source["ref"], **{name: grid[name] for name in ("name", "view", "container")}}
+                opened = facade.tool("open_record", tab_id=masked, grid_ref=grid_ref, key={"Source_Ref": "SHORT_"})
+                self.assertEqual((opened["state"], opened["tab_mode"]), ("opened", "read_only"))
+                self.assertEqual(opened["record_ref"]["key"], {"Header.Ref": "SHORT_"})
+                observed = facade.tool("wait_for", tab_id=masked,
+                                       condition={"kind": "field_value", "field": "Ref", "value": "SHORT_"})
+                self.assertEqual(observed["state"], "met")
+            unlinked = facade.tool("open_site", url=base + "Main?ScreenId=AA100001&FixtureMaskedCard=1")["tab_id"]
+            self.assertIsNone(facade.tool("inspect_screen", tab_id=unlinked)["record_ref"])
             tab_args = {"tab_id": tab_id, "screen_id": "PM301000"}
             common = facade.tool("select_tab", **tab_args, tab_name="TasksTab")
             self.assertEqual(common["state"], "selected")

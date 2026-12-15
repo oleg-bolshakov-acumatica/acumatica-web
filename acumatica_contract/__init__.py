@@ -5,7 +5,7 @@ import re
 
 
 SERVICE = "acumatica-site-mcp"
-VERSION = "0.6.4"
+VERSION = "0.6.5"
 CONTRACT_VERSION = 1
 MAX_MESSAGE = 1024 * 1024
 MAX_CALL_SECONDS = 120
@@ -19,7 +19,9 @@ class OperationError(Exception):
     @classmethod
     def from_details(cls, problem):
         context = {key: problem[key] for key in ("fallback", "candidates", "dialog", "dialog_detail", "coverage", "coverage_reason",
-                    "popup_closed", "capability", "editor", "application_build", "obstruction", "availability", "missing")
+                    "popup_closed", "editor_closed", "capability", "editor", "application_build", "obstruction",
+                    "availability", "missing", "foreground", "metrics", "property", "busy", "processing",
+                    "pending_client_work")
                    if key in problem and len(json_bytes(problem[key])) <= 16000}
         return cls(problem["code"], problem["message"], problem.get("outcome", "unknown"), **context)
 
@@ -122,9 +124,9 @@ TOOLS = {
         tool("get_screen_help", "Open contextual Help for the current screen and list its sections. Supply a visible topic title to open it or close to dismiss inline Help.",
              {"tab_id": TAB_ID, "topic": string(256), "wait_ms": {"type": "integer", "minimum": 0, "maximum": 10000},
               "close": {"type": "boolean"}, **BUDGET}, ("tab_id",), read_only=False),
-        tool("open_screen", "Open a Modern UI screen by ScreenID. Use refresh to reload. To explicitly discard changes, pass discard_changes=true with refresh and the current record_ref. Use inspect_screen for controls or detail=full for the whole snapshot.",
+        tool("open_screen", "Open a Modern UI screen by ScreenID. Use refresh to reload. To explicitly discard changes, pass discard_changes=true with refresh and the current record_ref. To abandon a stuck dialog, also supply its observed abandon_dialog_ref. This does not cancel server work. Use detail=full for the whole snapshot.",
              {"tab_id": TAB_ID, "screen_id": SCREEN_ID, "refresh": {"type": "boolean", "default": False},
-              "discard_changes": {"type": "boolean"}, "record_ref": RECORD,
+              "discard_changes": {"type": "boolean"}, "record_ref": RECORD, "abandon_dialog_ref": TAB_ID,
               "detail": {**string(7), "enum": ["summary", "full"], "default": "summary"}, **BUDGET},
              ("tab_id", "screen_id"), read_only=False),
         tool("inspect_screen", "Inspect the visible Modern UI. The result carries one shared reference (ref): a control reference is ref plus the control's name, view, or container. Supply a target to return only fields, grids, actions, or screen tabs.",
@@ -146,11 +148,12 @@ TOOLS = {
               "severity": {**string(8), "enum": ["problems", "error", "warning", "all"]},
               "include_stack": {"type": "boolean"},
               "request_index": {"type": "integer", "minimum": 0, "maximum": 9}, **BUDGET}, ("tab_id",), read_only=False),
-        tool("read_grid", "Read bounded rows from a screen grid or from a grid in the active dialog. Use the shared ref from inspect_screen, including dialog_ref when present. Row checkboxes return boolean values. Set details for column metadata and columns to return selected columns only.",
+        tool("read_grid", "Read a bounded range in the verified grid scope. Starts at the current page or viewport unless start=first requests the first window. Check coverage before concluding that a key is absent. Use details for column metadata.",
              {"tab_id": TAB_ID, "grid_ref": CONTROL, "limit": {"type": "integer", "minimum": 1, "maximum": 200},
-              "columns": array(string(256), 40), "details": {"type": "boolean", "default": False}, **BUDGET},
+              "columns": array(string(256), 40), "details": {"type": "boolean", "default": False},
+              "start": {**string(7), "enum": ["current", "first"]}, **BUDGET},
              ("tab_id", "grid_ref", "limit")),
-        tool("set_grid_cell", "Edit a visible text, numeric, date, or checkbox grid cell. Pass true or false for a checkbox. Address the row by its exact business key or use row_index and row_id from read_grid. Use the current shared ref, including dialog_ref for a dialog grid. Set editor_role=textbox for the scoped text fallback. Saving remains separate.",
+        tool("set_grid_cell", "Edit a supported visible grid editor. Use the exact business key or a current row_index and row_id. For a checkbox pass a boolean, for a selector an exact key, and for a drop-down an exact choice. For a dialog grid include dialog_ref. Saving remains separate.",
              {"tab_id": TAB_ID, "grid_ref": CONTROL, "key": KEY, "row_index": integer(0, 100000), "row_id": TAB_ID,
               "column": string(256), "value": VALUE, "editor_role": {**string(7), "enum": ["textbox"]}},
              ("tab_id", "grid_ref", "column", "value"), read_only=False),
@@ -231,12 +234,30 @@ def matches(rule, value):
     return value is None
 
 
+def schema_problem(rule, value, path=""):
+    if rule.get("type") == "object" and isinstance(value, dict):
+        properties = rule.get("properties", {})
+        missing = [key for key in rule.get("required", ()) if key not in value]
+        if missing:
+            return {"missing": [path + key for key in missing]}
+        for key in value:
+            if key not in properties and not rule.get("additionalProperties", False):
+                problem = {"candidates": list(properties)}
+                if isinstance(key, str) and re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_]{0,63}", key):
+                    problem["property"] = path + key
+                return problem
+            if key in properties and not matches(properties[key], value[key]):
+                return schema_problem(properties[key], value[key], path + key + ".")
+    return {"property": path.rstrip(".")} if path else {}
+
+
 def validate_arguments(name, args):
     if not isinstance(name, str) or name not in TOOLS:
         raise OperationError("unknown_operation", "Choose an operation from tools/list.")
     schema = TOOLS[name]["inputSchema"]
     if not matches(schema, args):
-        raise OperationError("invalid_arguments", f"Arguments for {name} do not match its published schema.")
+        raise OperationError("invalid_arguments", f"Arguments for {name} do not match its published schema.",
+                             **schema_problem(schema, args))
     defaults = {key: rule["default"] for key, rule in schema["properties"].items() if "default" in rule}
     arguments = {**defaults, **args}
     for ref_name in ("field_ref", "grid_ref"):

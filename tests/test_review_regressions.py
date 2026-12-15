@@ -6,9 +6,11 @@ from unittest.mock import AsyncMock, patch
 from acumatica_contract import OperationError, json_bytes
 from acumatica_proxy.browser import Browser
 from acumatica_proxy.grid import Grid
+from acumatica_proxy import modern, request_deadline
 from acumatica_proxy.modern import Modern
 from acumatica_proxy.server import Application
 from acumatica_proxy.sites import Sites
+from acumatica_proxy.values import equivalent
 from scripts import benchmark
 from tests.test_modern_workflow import BASE, CONTEXT
 
@@ -39,6 +41,109 @@ class ActionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((result["state"], result["outcome"]), ("login_required", "unknown"))
         self.tab.click.assert_awaited_once()
 
+    async def test_read_only_inherits_to_descendants_before_dispatch(self):
+        await self.ui.set_tab_mode(self.tab.id, "read_only")
+        for target, opener in (("grandchild", "child"), ("child", self.tab.target_id)):
+            self.browser.event(None, "Target.targetCreated", {"targetInfo": {
+                "type": "page", "targetId": target, "openerId": opener,
+            }})
+        for target in ("child", "grandchild"):
+            child = self.browser.tab(target)
+            with self.assertRaises(OperationError) as failure:
+                self.ui.require_write(child.id, child)
+            self.assertEqual(failure.exception.details["code"], "read_only_tab")
+        unrelated = self.browser.tab("unrelated")
+        self.ui.require_write(unrelated.id, unrelated)
+
+    async def test_read_only_cancel_requires_a_clean_verified_form(self):
+        reference = {**self.ref, "key": {"Doc.Ref": "A"}}
+        self.ui.read = AsyncMock(return_value={
+            "state": "ready", "point": {"x": 1, "y": 2},
+            "action": {"name": "Cancel", "scope": "form", "aliases": []},
+        })
+        await self.ui.set_tab_mode(self.tab.id, "read_only")
+        self.ui.snapshot = AsyncMock(return_value={**self.before, "record_ref": reference, "dirty": True})
+        with self.assertRaises(OperationError) as error:
+            await self.ui.invoke_action(self.tab.id, "AA100000", "Cancel", record_ref=reference)
+        self.assertEqual(error.exception.details["code"], "read_only_tab")
+        self.tab.click.assert_not_awaited()
+
+        self.ui.snapshot = AsyncMock(return_value={**self.before, "record_ref": reference, "dirty": False})
+        await self.ui.invoke_action(self.tab.id, "AA100000", "Cancel", record_ref=reference)
+        self.tab.click.assert_awaited_once()
+
+    async def test_save_verification_surfaces_a_persisted_grid_mismatch(self):
+        reference = {**self.ref, "key": {"Doc.Ref": "A"}}
+        saved = {**self.before, "record_ref": reference, "save_enabled": False}
+        self.ui.navigate = AsyncMock(return_value=saved)
+        self.ui.read = AsyncMock(return_value={"state": "ready", "matches": 1, "value": "29.57"})
+        self.ui.track_edit(self.tab, reference, ("cell", "Amount"), {
+            "grid": {"name": "Lines"}, "column": "Amount", "key": {"ID": "1"}, "rendered_key": None, "value": "40",
+        })
+        result = await self.ui.verify_persisted_edits(self.tab, BASE, saved, self.tab.tracked_edits)
+        self.assertEqual(result["state"], "save_value_mismatch")
+        self.assertEqual(result["differences"], [
+            {"grid": "Lines", "column": "Amount", "expected": "40", "observed": "29.57"},
+        ])
+        self.ui.navigate.assert_awaited_once_with(self.tab.id, "AA100000", True, refresh_ref=reference, locked=True)
+
+    async def test_save_with_short_remaining_budget_preserves_completion_without_starting_reload(self):
+        reference = {**self.ref, "key": {"Doc.Ref": "A"}}
+        saved = {**self.before, "record_ref": reference}
+        self.ui.navigate = AsyncMock()
+        token = request_deadline.set(asyncio.get_running_loop().time() + 2)
+        try:
+            result = await self.ui.verify_persisted_edits(self.tab, BASE, saved, {"edits": {}})
+        finally:
+            request_deadline.reset(token)
+        self.assertEqual((result["state"], result["verification"], result["record_ref"]),
+                         ("save_unconfirmed", "observed_save_completion", reference))
+        self.ui.navigate.assert_not_awaited()
+
+    async def test_save_compares_persisted_editor_format_and_reports_unconfirmed_edits(self):
+        reference = {**self.ref, "key": {"Doc.Ref": "A"}}
+        saved = {**self.before, "record_ref": reference}
+        self.ui.navigate = AsyncMock(return_value=saved)
+        self.ui.read = AsyncMock(side_effect=[{"state": "ready", "matches": 1, "value": "1,500.00"},
+                                              {"state": "ready", "matches": 1, "value": "Old"}])
+        common = {"grid": {"name": "Lines"}, "key": {"ID": "1"}, "rendered_key": None}
+        self.ui.track_edit(self.tab, reference, ("cell", "Amount"), {
+            **common, "column": "Amount", "value": "1500", "editor": "qp-number-editor",
+        })
+        self.ui.track_edit(self.tab, reference, ("cell", "Label"), {
+            **common, "column": "Label", "value": "New", "editor": "text", "pending": True,
+        })
+        result = await self.ui.verify_persisted_edits(self.tab, BASE, saved, self.tab.tracked_edits)
+        self.assertEqual((result["state"], result["verified_edits"]), ("save_unconfirmed", 1))
+        self.assertEqual(result["unverified_edits"], [
+            {"grid": "Lines", "column": "Label", "reason": "edit_unconfirmed", "observed": "Old"},
+        ])
+
+    async def test_cold_wait_retries_initial_observation_and_reports_a_bounded_failure(self):
+        self.tab.observe_network.side_effect = [OperationError("cdp_command_failed", "Chrome context changed."), None]
+        self.ui.snapshot = AsyncMock(return_value=self.before)
+        settled = await self.ui.wait_for(self.tab.id, {"kind": "idle"}, timeout_ms=1000)
+        self.assertEqual(settled["state"], "met")
+        self.tab.observe_network.side_effect = OperationError("cdp_command_failed", "Chrome context changed.")
+        timed_out = await self.ui.wait_for(self.tab.id, {"kind": "idle"}, timeout_ms=80)
+        self.assertEqual((timed_out["state"], timed_out["observation_error"]), ("not_met", "cdp_command_failed"))
+        self.ui.snapshot.assert_awaited_once()
+
+    async def test_clicked_link_evidence_is_limited_to_read_only_and_the_observed_view(self):
+        self.tab.evaluate = AsyncMock(return_value={"state": "ready"})
+        self.tab.record_link = {"base": BASE, "epoch": self.tab.navigation_epoch, "network_epoch": self.tab.network_epoch,
+                                "proof": {"screen": "AA200000", "view": "new-view", "context": CONTEXT,
+                                          "route_keys": [], "column": "Source_Ref", "value": "A"}}
+        ui = Modern(None, SimpleNamespace(data={}))
+        await ui.read(self.tab, BASE, "snapshot")
+        self.assertNotIn('"linked_record":', self.tab.evaluate.await_args.args[0])
+        self.browser.restrict_tab(self.tab.target_id)
+        await ui.read(self.tab, BASE, "snapshot")
+        self.assertIn('"linked_record":', self.tab.evaluate.await_args.args[0])
+        self.tab.network_epoch += 1
+        await ui.read(self.tab, BASE, "snapshot")
+        self.assertNotIn('"linked_record":', self.tab.evaluate.await_args.args[0])
+
     async def test_observation_failure_preserves_dispatched_click(self):
         self.ui.snapshot = AsyncMock(side_effect=[self.before, OperationError("tab_closed", "The tab closed.")])
         result = await self.ui.invoke_action(self.tab.id, "AA100000", "Apply", screen_ref=self.ref)
@@ -60,7 +165,8 @@ class ActionTests(unittest.IsolatedAsyncioTestCase):
         self.tab.click.side_effect = opened
         result = await self.ui.invoke_action(self.tab.id, "AA100000", "Apply", screen_ref=self.ref)
         self.assertEqual(result["navigation"], "child_observed")
-        self.assertEqual(result["opened_tabs"], [{"tab_id": self.browser.tab("matching").id, "state": "loading"}])
+        self.assertEqual(result["opened_tabs"], [{"tab_id": self.browser.tab("matching").id, "state": "loading",
+                                                  "tab_mode": "write_enabled"}])
 
     async def test_pending_field_expectation_includes_observed_operation(self):
         active = {**self.before, "processing_visible": True}
@@ -156,6 +262,41 @@ class ActionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((result["state"], result["discarded_changes"]), ("ready", True))
         self.assertEqual([call.args[0] for call in self.tab.command.await_args_list],
                          ["Page.reload", "Page.handleJavaScriptDialog"])
+
+    async def test_only_exact_authorized_dialog_can_be_abandoned(self):
+        reference = {**self.ref, "key": {"Doc.Ref": "<NEW>"}}
+        after = {**self.before, "tab_id": self.tab.id, "busy": False}
+        before = {**after, "record_ref": reference, "dirty": True, "dialog": "Options", "dialog_ref": "current"}
+        self.ui.snapshot = AsyncMock(return_value=before)
+        self.tab.pending_dialog_reply = {"ref": "current", "command": "Apply", "errors": []}
+        self.tab.command = AsyncMock()
+        with self.assertRaises(OperationError) as failure:
+            await self.ui.open_screen(self.tab.id, "AA100000", refresh=True,
+                                      discard_changes=True, record_ref=reference, abandon_dialog_ref="old")
+        self.assertEqual(failure.exception.details["code"], "record_context_changed")
+        self.tab.command.assert_not_awaited()
+
+        self.ui.snapshot.return_value = {**before, "processing_active": True}
+        with self.assertRaises(OperationError) as failure:
+            await self.ui.open_screen(self.tab.id, "AA100000", refresh=True,
+                                      discard_changes=True, record_ref=reference, abandon_dialog_ref="current")
+        error = OperationError.from_details(failure.exception.details).details
+        self.assertEqual((error["code"], error["processing"]), ("busy", True))
+        self.assertEqual(error["pending_client_work"], {"pending_dialog_command": "Apply"})
+        self.tab.command.assert_not_awaited()
+
+        async def reload(*_args):
+            self.tab.navigation_epoch += 1
+            return False
+
+        self.ui.reload_discard = AsyncMock(side_effect=reload)
+        self.ui.snapshot = AsyncMock(side_effect=[before, after])
+        self.ui.read = AsyncMock(return_value=after)
+        result = await self.ui.open_screen(self.tab.id, "AA100000", refresh=True,
+                                           discard_changes=True, record_ref=reference, abandon_dialog_ref="current")
+        self.assertTrue(result["discarded_changes"])
+        self.assertTrue(result["pending_reply_abandoned"])
+        self.assertEqual(result["previous_outcome"], "unknown")
 
     async def test_only_the_same_context_confirms_the_observed_change(self):
         after = {**self.before, "fields": [{**self.before["fields"][0], "value": "Closed"}]}
@@ -296,11 +437,13 @@ class FieldFocusTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_focus_reset_after_select_all_prevents_native_input(self):
         ui = Modern(None, SimpleNamespace(data={}))
+        ui.read = AsyncMock(return_value={})
         point = {"x": 1, "y": 2}
         target = {"state": "ready", "point": point, "editor_ref": "description"}
         focused = {"state": "ready", "focused": True}
         lost = {"state": "ready", "focused": False}
-        observe = AsyncMock(side_effect=[focused, lost, target, focused, lost])
+        armed = {**focused, "armed": True}
+        observe = AsyncMock(side_effect=[focused, armed, lost, target, focused, armed, lost])
         tab = SimpleNamespace(click=AsyncMock(), key=AsyncMock(), replace_text=AsyncMock())
         with self.assertRaises(OperationError) as failure:
             await ui.guarded_text(tab, BASE, target, "Test description", observe)
@@ -312,11 +455,12 @@ class FieldFocusTests(unittest.IsolatedAsyncioTestCase):
         ui = Modern(None, SimpleNamespace(data={}))
         ui.read = AsyncMock(return_value={"state": "observed", "focused": False, "blocked": True})
         target = {"state": "ready", "point": {"x": 1, "y": 2}, "editor_ref": "description"}
-        observe = AsyncMock(side_effect=[{"state": "ready", "focused": True}, {"state": "ready", "armed": True}])
+        focused = {"state": "ready", "focused": True}
+        observe = AsyncMock(side_effect=[focused, {**focused, "armed": True}, focused])
         tab = SimpleNamespace(click=AsyncMock(), key=AsyncMock(), replace_text=AsyncMock())
         self.assertFalse(await ui.guarded_text(tab, BASE, target, "Test description", observe))
         tab.replace_text.assert_awaited_once_with("Test description")
-        self.assertEqual(ui.read.await_args.kwargs["token"], observe.await_args.args[0]["arm"])
+        self.assertEqual(ui.read.await_args.kwargs["token"], observe.await_args_list[1].args[0]["arm"])
 
     async def test_changed_key_is_reported_before_waiting_for_the_description(self):
         ui = Modern(None, SimpleNamespace(data={}))
@@ -348,6 +492,23 @@ class FieldFocusTests(unittest.IsolatedAsyncioTestCase):
 
 
 class GridTests(unittest.IsolatedAsyncioTestCase):
+    async def test_grid_reads_from_later_pages_disclose_incomplete_coverage(self):
+        tab = SimpleNamespace(id="t", lock=asyncio.Lock(), active_filters={}, observe_network=AsyncMock())
+        grid = Grid(SimpleNamespace(tab=lambda _: tab))
+        grid.observed = AsyncMock(return_value=(BASE, {}, {}))
+        grid.read_ready = AsyncMock(return_value={
+            "columns": [{"name": "ID", "filtered": False}], "quick_filter": None, "total": 36,
+            "paged": True, "page": 6, "next_page": False, "virtual": False, "scroll": None, "empty": False,
+            "remaining_rendered": False,
+            "rows": [{"index": 0, "row_id": "id", "values": {"ID": "A"}}],
+        })
+        grid.advance = AsyncMock(return_value=None)
+        ref = {"screen_id": "AA100000", "name": "Grid", "view": "", "container": ""}
+        result = await grid.read_grid(tab.id, ref, 100)
+        self.assertEqual((result["coverage"], result["coverage_reason"], result["start_page"]),
+                         ("from_current_position", "earlier_rows_unread", 6))
+        self.assertTrue(result["more_rows"])
+
     async def test_applied_filter_waits_for_its_own_dialog_to_close(self):
         tab = SimpleNamespace(id="t", lock=asyncio.Lock(), network=set(), active_filters={}, observe_network=AsyncMock())
         ui = Modern(None, SimpleNamespace(data={}))
@@ -410,6 +571,38 @@ class GridTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((result["coverage"], result["total_rows"], result["more_rows"]), ("paged_rows", 4, False))
         grid.advance.assert_awaited_once()
 
+    async def test_new_page_label_alone_does_not_confirm_a_new_window(self):
+        ui = SimpleNamespace(read=AsyncMock(return_value={"point": {"x": 1, "y": 1}}),
+                             require_point=lambda target, *args, **kwargs: target["point"])
+        grid = Grid(ui)
+        tab = SimpleNamespace(click=AsyncMock(), network=set())
+        first = {"scroll": None, "virtual": False, "remaining_rendered": False, "next_page": True,
+                 "page": 1, "busy": False, "rows": [{"values": {"ID": "A"}}]}
+        pending = {**first, "page": 2}
+        loaded = {**pending, "rows": [{"values": {"ID": "B"}}]}
+        grid.read_once = AsyncMock(side_effect=[pending, loaded])
+
+        async def verify(sample, accepts, **kwargs):
+            self.assertFalse(accepts(await sample()))
+            ready = await sample()
+            return ready, accepts(ready)
+
+        ui.wait = verify
+        result = await grid.advance(tab, BASE, {}, {}, first, 25)
+        self.assertEqual(result, {**loaded, "advanced_page": True})
+        tab.click.assert_awaited_once()
+
+    async def test_pager_click_requires_the_same_rendered_control_after_activation(self):
+        point = {"x": 1, "y": 1}
+        ui = SimpleNamespace(read=AsyncMock(side_effect=[
+            {"point": point, "foreground": False, "pager_ref": "original"},
+            {"point": point, "foreground": True, "pager_ref": "replacement"},
+        ]))
+        tab = SimpleNamespace(command=AsyncMock(), click=AsyncMock())
+        self.assertFalse(await Grid(ui).press_pager(tab, BASE, {}, {}, "grid_first_page"))
+        tab.command.assert_awaited_once_with("Page.bringToFront")
+        tab.click.assert_not_awaited()
+
     async def test_checkbox_updates_once_and_reuses_same_dialog_reference(self):
         tab = SimpleNamespace(id="t", lock=asyncio.Lock(), draft=None, network=set(),
                               observe_network=AsyncMock(), click=AsyncMock(), observed_dirty=None)
@@ -459,6 +652,35 @@ class GridTests(unittest.IsolatedAsyncioTestCase):
         result = await grid.set_grid_cell("t", {}, "Selected", False, key={"ID": "A"})
         self.assertEqual((result["state"], result["outcome"]), ("grid_edit_unconfirmed", "unknown"))
         tab.click.assert_awaited_once_with(target["cell_point"])
+        # The still-resolved row reports the observed cell so the caller can reconcile without a blind retry.
+        self.assertIs(result["observed_value"], True)
+        self.assertNotIn("row_id", result)
+
+    async def test_unconfirmed_text_cell_reports_observed_value_and_renewed_row(self):
+        tab = SimpleNamespace(lock=asyncio.Lock(), observe_network=AsyncMock(), click=AsyncMock(), network=set())
+        before = {"state": "ready", "errors": []}
+        target = {**before, "busy": False, "matches": 1, "column": "Qty", "value": "0.00", "row_index": 0,
+                  "row_id": "r-old", "row_values": {"ID": "A", "Qty": "0.00"}, "editor": "qp-number-editor",
+                  "edit_point": {"x": 1, "y": 2}}
+        after = {**target, "value": "1,500.50", "row_id": "r-new", "row_values": {"ID": "A", "Qty": "1,500.50"},
+                 "edit_point": None}
+        ui = Modern(None, SimpleNamespace(data={}))
+        ui.tab = lambda _: tab
+        ui.require_write = lambda *args: None
+        ui.read = AsyncMock(return_value=target)
+        ui.guarded_text = AsyncMock(return_value=True)
+        async def until_settled(_sample, accepts, **_kwargs):
+            with patch("acumatica_proxy.grid.perf_counter", side_effect=[1.0, 1.25]):
+                self.assertFalse(accepts(after))
+                self.assertTrue(accepts(after))
+            return after, True
+
+        ui.wait = until_settled
+        grid = Grid(ui)
+        grid.observed = AsyncMock(return_value=(BASE, before, {}))
+        result = await grid.set_grid_cell("t", {}, "Qty", "1500", key={"ID": "A"})
+        self.assertEqual((result["state"], result["outcome"]), ("grid_edit_unconfirmed", "unknown"))
+        self.assertEqual((result["observed_value"], result["row_index"], result["row_id"]), ("1,500.50", 0, "r-new"))
 
     async def test_unsettled_grid_retains_coverage_when_aggregated(self):
         grid = Grid(None)
@@ -483,6 +705,7 @@ class GridTests(unittest.IsolatedAsyncioTestCase):
         ui.tab = lambda _: tab
         ui.require_write = lambda *args: None
         ui.read = AsyncMock(side_effect=[target, target, after])
+        ui.guarded_text = AsyncMock(return_value=True)
         grid = Grid(ui)
         grid.observed = AsyncMock(return_value=(BASE, before, {}))
         result = await grid.set_grid_cell("t", {}, "Qty", "2", key={"ID": "A"})
@@ -505,11 +728,13 @@ class GridTests(unittest.IsolatedAsyncioTestCase):
         ui.tab = lambda _: tab
         ui.require_write = lambda *args: None
         ui.read = AsyncMock(side_effect=[target, target, after])
+        ui.guarded_text = AsyncMock(return_value=True)
         grid = Grid(ui)
         grid.observed = AsyncMock(return_value=(BASE, before, {}))
         result = await grid.set_grid_cell("t", {}, "Amount", "3000", row_index=0, row_id="observed-row")
         self.assertEqual((result["state"], result["row_index"], result["value"]), ("updated", 1, "3,000.00"))
-        tab.key.assert_awaited_once_with("Enter", modifiers=2)
+        self.assertEqual(ui.guarded_text.await_args.kwargs["finish_key"], "Enter")
+        self.assertEqual(ui.guarded_text.await_args.kwargs["modifiers"], 2)
         self.assertEqual([call.kwargs["reconcileRow"] for call in ui.read.await_args_list], [False, False, True])
 
     async def test_budget_keeps_grid_coverage_and_metrics_when_row_is_too_wide(self):
@@ -527,11 +752,24 @@ class GridTests(unittest.IsolatedAsyncioTestCase):
 
 
 class SearchTests(unittest.IsolatedAsyncioTestCase):
+    async def test_search_does_not_type_into_the_previously_focused_form(self):
+        tab = SimpleNamespace(click=AsyncMock(), key=AsyncMock(), replace_text=AsyncMock())
+        input_box = {"state": "ready", "point": {"x": 1, "y": 2}, "editor_ref": "search",
+                     "has_value": False, "focused": False}
+        with patch("acumatica_proxy.sites.observe", new=AsyncMock(return_value=input_box)):
+            with self.assertRaises(OperationError) as failure:
+                await Sites.search_text(tab, BASE, "http://example.test:30257", "SCREEN", input_box, "SCREEN")
+        self.assertEqual((failure.exception.details["code"], failure.exception.details["outcome"]),
+                         ("search_focus_unconfirmed", "not_applied"))
+        tab.key.assert_not_awaited()
+        tab.replace_text.assert_not_awaited()
+
     async def test_single_partial_caption_never_opens(self):
         tab = SimpleNamespace(lock=asyncio.Lock(), dialog=None, command=AsyncMock(), enter_text=AsyncMock(),
                               click=AsyncMock(), key=AsyncMock())
         sites = Sites(SimpleNamespace(get_tab=lambda _: tab), SimpleNamespace(data={}))
         sites.probe = AsyncMock(return_value={"base_url": BASE, "login_state": "signed_in"})
+        sites.search_text = AsyncMock(return_value=True)
         search_input = {"point": {"x": 1, "y": 2}, "has_value": False}
         search_results = {"state": "observed", "exact_count": 0, "truncated": False, "results": [
             {"caption": "Projects", "screen_id": "AA100000", "point": {"x": 2, "y": 3}}]}
@@ -556,6 +794,21 @@ class SearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((pending["state"], result["state"]), ("help_pending", "section_observed"))
         self.assertEqual(result["url"], url)
         tab.click.assert_awaited_once_with(found["topic_point"])
+
+
+class ValueTests(unittest.TestCase):
+    def test_grouped_integer_matches_only_a_comma_grouped_display(self):
+        self.assertTrue(equivalent("1,500.00", "1,500", "qp-number-editor"))
+        self.assertTrue(equivalent("1,500.00", "1500", "number"))
+        self.assertFalse(equivalent("1,500.00", "1,50", "qp-number-editor"))
+        self.assertFalse(equivalent("1.500,00", "1,500", "qp-number-editor"))
+        self.assertFalse(equivalent("1,500.00", "1,500", "text"))
+
+
+class PersistenceCheckTests(unittest.TestCase):
+    def test_verifying_reload_has_the_navigation_budget(self):
+        # A clean PM301000 reload took 9.3-9.7 s on QA; the check must not end before navigation can arrive.
+        self.assertGreaterEqual(modern.PERSISTENCE_CHECK_SECONDS, 22)
 
 
 class BenchmarkTests(unittest.TestCase):

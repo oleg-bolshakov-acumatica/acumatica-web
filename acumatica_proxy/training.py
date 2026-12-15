@@ -1,6 +1,7 @@
 import asyncio
 
 from acumatica_contract import OperationError, json_bytes
+from .text_input import DOM_TEXT_INPUT, enter_text, focus_scope
 
 from .sites import DOM, Sites
 from .shell import wait_for
@@ -46,9 +47,24 @@ class Training:
             raise OperationError("training_password_unavailable", "Supply the training password in one local line.")
         return value
 
-    async def observe(self, tab, base, task="observe"):
-        expression = f"({LOGIN})({json_bytes(base).decode()}, {json_bytes(task).decode()})"
+    async def observe(self, tab, base, task="observe", **options):
+        expression = (f"({LOGIN})({json_bytes(base).decode()}, {json_bytes(task).decode()}, "
+                      f"{json_bytes(options).decode()}, {DOM_TEXT_INPUT})")
         return await tab.evaluate(expression)
+
+    async def type_login(self, tab, base, task, target, value, tenant=None):
+        async def sample(text_check=None):
+            return await self.observe(tab, base, task, text_check=text_check)
+
+        def verify(result):
+            if result["state"] != "ready" or (tenant and not self.selected(result, tenant)):
+                raise OperationError("training_focus_unconfirmed", "Verify the login form and tenant before entering text.")
+
+        async def receipt(token, **options):
+            return await self.observe(tab, base, "text_guard_status", token=token, **options)
+
+        return await enter_text(tab, target, value, sample, receipt, check_ready=verify,
+                                error_code="training_focus_unconfirmed")
 
     @staticmethod
     def selected(observation, tenant):
@@ -59,13 +75,25 @@ class Training:
             return "ready"
         target = await self.observe(tab, base, "tenant")
         if target.get("control") == "text" and target.get("point"):
-            await tab.enter_text(target["point"], tenant)
+            if not await self.type_login(tab, base, "tenant", target, tenant):
+                return "training_focus_unconfirmed"
         elif target.get("control") == "select" and target.get("point"):
             matches = [item for item in target.get("choices", []) if tenant.casefold() in
                        {item["key"].casefold(), item["name"].casefold()}]
             if len(matches) != 1 or matches[0]["index"] > 40:
                 return "training_tenant_mismatch"
-            await tab.choose_native(target["point"], matches[0]["index"])
+            async def focused_tenant():
+                current = await self.observe(tab, base, "tenant")
+                return (current["state"] == "ready" and current.get("editor_ref") == target.get("editor_ref")
+                        and current.get("focused"))
+
+            async def tenant_control():
+                return await self.observe(tab, base, "tenant")
+
+            async with focus_scope(tab, target, tenant_control) as current:
+                if current.get("editor_ref") != target.get("editor_ref") or current.get("choices") != target.get("choices"):
+                    return "training_tenant_unverified"
+                await tab.choose_native(current["point"], matches[0]["index"], focused_tenant)
         else:
             return "training_tenant_mismatch"
 
@@ -146,13 +174,17 @@ class Training:
                     return self.manual(tab, observation["state"])
                 if tenant and not self.selected(observation, tenant):
                     return self.manual(tab, "training_tenant_unverified")
-                await tab.enter_text(observation["point"], value)
-            submit = await self.observe(tab, base, "submit")
-            if submit["state"] != "ready":
-                return self.manual(tab, submit["state"])
-            if tenant and not self.selected(submit, tenant):
-                return self.manual(tab, "training_tenant_unverified")
-            await tab.click(submit["point"])
+                if not await self.type_login(tab, base, control, observation, value, tenant):
+                    return self.manual(tab, "training_focus_unconfirmed")
+            async def submit_control():
+                return await self.observe(tab, base, "submit")
+
+            async with focus_scope(tab, await submit_control(), submit_control) as submit:
+                if submit["state"] != "ready" or submit.get("foreground") is False:
+                    return self.manual(tab, submit["state"] if submit["state"] != "ready" else "training_focus_unconfirmed")
+                if tenant and not self.selected(submit, tenant):
+                    return self.manual(tab, "training_tenant_unverified")
+                await tab.click(submit["point"])
 
             loop = asyncio.get_running_loop()
             deadline = loop.time() + 24

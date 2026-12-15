@@ -11,6 +11,7 @@ from weakref import WeakValueDictionary
 from acumatica_contract import OperationError
 from . import metrics
 from .shell import observe, open_settings_item, wait_for
+from .text_input import enter_text
 
 
 DOM = Path(__file__).with_name("dom")
@@ -120,8 +121,10 @@ class Sites:
         return sorted(values, key=len, reverse=True)
 
     async def probe(self, tab, candidate_url, *, current=False):
+        related_base = getattr(tab, "related_base", None)
+        bases = [*self.configured, *([related_base] if related_base else [])]
         try:
-            candidate = base_for(candidate_url, self.configured)
+            candidate = base_for(candidate_url, bases)
         except ValueError:
             candidate = None
         if not candidate and not current:
@@ -131,7 +134,7 @@ class Sites:
             return None
         actual = result.get("url", "")
         try:
-            base = base_for(actual, self.configured)
+            base = base_for(actual, bases)
             parts = parse_url(actual)
         except ValueError:
             return None
@@ -173,7 +176,9 @@ class Sites:
                             read_only = self.action_profile == "read_only" or tab.target_id in getattr(
                                 browser, "read_only_targets", ())
                             found.append({**self.with_cached(tab.site), "action_policy_profile": self.action_profile,
-                                          "tab_mode": "read_only" if read_only else "write_enabled"})
+                                          "tab_mode": "read_only" if read_only else "write_enabled",
+                                          **({"pending_ui": "dialog_reply_pending"}
+                                             if getattr(tab, "pending_dialog_reply", None) else {})})
                     except OperationError:
                         skipped += 1
             return found, skipped
@@ -198,7 +203,8 @@ class Sites:
             if site:
                 return self.with_cached(site)
         return {"tab_id": tab.id, "browser_id": browser.id, "base_url": None, "login_state": "unknown",
-                "state": "site_unconfirmed", "origin": origin_for(parts)}
+                "state": "site_unconfirmed", "origin": origin_for(parts),
+                "hint": "Keep this tab and check its login or signed-in state after the first page loads."}
 
     async def about(self, tab, base, origin):
         existing = await observe(tab, base, origin, "about")
@@ -302,13 +308,13 @@ class Sites:
                 raise OperationError("manual_dialog", "Resolve the current Chrome dialog first.")
             base = site["base_url"]
             origin = origin_for(parse_url(base))
-            await tab.command("Page.bringToFront")
             found = await observe(tab, base, origin, "search_input", screen=wanted)
             if not found.get("point"):
                 return {"tab_id": tab_id, **subject, "state": found.get("state", "search_unavailable")}
             if found["has_value"]:
                 return {"tab_id": tab_id, **subject, "state": "search_in_use"}
-            await tab.enter_text(found["point"], wanted)
+            if not await self.search_text(tab, base, origin, wanted, found, wanted):
+                return {"tab_id": tab_id, **subject, "state": "search_unconfirmed", "outcome": "unknown"}
 
             async def read():
                 return await observe(tab, base, origin, "search_results", screen=wanted, want_point=open,
@@ -353,8 +359,26 @@ class Sites:
     async def clear_search(self, tab, base, origin, wanted):
         current = await observe(tab, base, origin, "search_input", screen=wanted)
         if current.get("own_query") and current.get("point"):
-            await tab.enter_text(current["point"], "")
-            await tab.key("Escape")
+            try:
+                await self.search_text(tab, base, origin, wanted, current, "", finish_key="Escape")
+            except OperationError:
+                # The search result remains valid even when its query cannot be cleared safely.
+                pass
+
+    @staticmethod
+    async def search_text(tab, base, origin, wanted, target, value, *, finish_key=None):
+        async def sample(text_check=None):
+            return await observe(tab, base, origin, "search_input", screen=wanted, text_check=text_check)
+
+        def verify(result):
+            if result["state"] != "ready" or (result.get("has_value") if value else not result.get("own_query")):
+                raise OperationError("search_focus_unconfirmed", "The shell search is no longer available for this input.")
+
+        async def receipt(token, **options):
+            return await observe(tab, base, origin, "text_guard_status", token=token, **options)
+
+        return await enter_text(tab, target, value, sample, receipt, check_ready=verify,
+                                error_code="search_focus_unconfirmed", finish_key=finish_key)
 
     async def get_screen_help(self, tab_id, topic=None, wait_ms=2500, close=False):
         tab = self.browsers.get_tab(tab_id)

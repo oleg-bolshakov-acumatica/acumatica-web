@@ -24,7 +24,9 @@ The first request after Chrome startup, sign-in, or a period of inactivity can t
 
 Read `overlays` from `read_visible` or `diagnose_screen`. For an observed dismissible popup, use `press_control(role="popup", label=<popup ref>)` with the original screen or record reference. Verify closure before using the parent dialog's Cancel or another control. Use the dialog's own explicit reply for a business confirmation.
 
-When the user authorizes discarding the current changes, prefer the form's Cancel. To explicitly discard with a reload, pass `refresh=true`, `discard_changes=true`, and the verified current `record_ref` to `open_screen`. Check the resulting record or fresh draft before continuing.
+When the user authorizes discarding the current changes, use the rendered Cancel or pass `refresh=true`, `discard_changes=true`, and the verified current `record_ref` to `open_screen`. For a stuck dialog, add the current `ref.dialog_ref` as `abandon_dialog_ref`. A successful reload confirms discard of local UI changes. Check the previous operation and affected record when `previous_outcome` is unknown. A callback can have changed the server record before the reload.
+
+After one safe recovery attempt, use a fresh observation to choose the next action. When there is no verified exit, report the tab, active scope, and unsaved draft, then obtain the user's decision before discarding it.
 
 ## Enable or disable a feature
 

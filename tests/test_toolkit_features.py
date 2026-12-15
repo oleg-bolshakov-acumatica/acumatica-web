@@ -37,6 +37,11 @@ class GridChangeTests(unittest.TestCase):
     def test_unchanged_grid_reports_nothing(self):
         self.assertEqual(grid_changes(self.state(1, [0], 5), self.state(1, [0], 5)), [])
 
+    def test_same_size_window_reports_content_change(self):
+        changes = grid_changes(self.state(1, [0], 5), self.state(1, [0], 9))
+        self.assertEqual(changes, [{"grid": "G", "container": "c", "rows": 1, "previous_rows": 1,
+                                    "rendered_content_changed": True}])
+
 
 class BudgetTests(unittest.TestCase):
     def test_lists_are_cut_and_the_result_is_marked(self):

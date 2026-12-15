@@ -4,6 +4,7 @@ from time import perf_counter
 
 from acumatica_contract import OperationError, json_bytes
 from . import metrics
+from .text_input import DOM_TEXT_INPUT
 
 
 DOM = Path(__file__).with_name("dom")
@@ -36,7 +37,7 @@ async def wait_for(collect, done, seconds):
 
 async def observe(tab, base, origin, mode, **kwargs):
     data = {"base": base, "mode": mode, **kwargs}
-    result = await tab.evaluate(f"({SHELL})({json_bytes(data).decode()})", origin=origin)
+    result = await tab.evaluate(f"({SHELL})({json_bytes(data).decode()}, {DOM_TEXT_INPUT})", origin=origin)
     if not isinstance(result, dict):
         raise OperationError("page_evaluation_failed", "The Acumatica shell did not return its control state.")
     if result.get("state") == "tab_site_changed":
