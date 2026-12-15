@@ -16,6 +16,12 @@ class SiteContractTests(unittest.TestCase):
                          base + "Wiki/ShowWiki.aspx?pageID=guide#Billing")
         self.assertEqual(help_url(base + "(W(4))/Help?PageID=guide", base),
                          base + "(W(4))/Help?PageID=guide")
+        route = "(W(4))/Main?ScreenID=ShowWiki&pageid=guide"
+        self.assertEqual(help_url(base + route + "&token=secret", base), base + route)
+        self.assertIsNone(help_url(base + route + "&screenId=PM301000", base))
+        self.assertIsNone(help_url(base + route + "&PageId=another", base))
+        self.assertIsNone(help_url(base + "Main?ScreenID=PM301000&pageid=guide", base))
+        self.assertIsNone(help_url("https://example.test/Other/" + route, base))
         self.assertIsNone(help_url("https://example.test/Other/Wiki/ShowWiki.aspx?pageID=guide", base))
         self.assertIsNone(help_url("https://beacon.acumatica.com.other.test/guide", base))
 

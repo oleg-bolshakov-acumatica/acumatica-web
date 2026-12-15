@@ -14,9 +14,13 @@ class BackendClient:
         self.path = path
 
     def request(self, config, method, path, body=None, timeout=3):
+        try:
+            token = config.token()
+        except ValueError as error:
+            raise OperationError("invalid_config", str(error)) from error
         connection = http.client.HTTPConnection("127.0.0.1", config.port, timeout=timeout)
         try:
-            headers = {"Authorization": f"Bearer {config.token()}", "Accept": "application/json"}
+            headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
             encoded = None
             if body is not None:
                 encoded = json_bytes(body)
@@ -48,7 +52,7 @@ class BackendClient:
             raise OperationError("backend_http_error", f"Backend returned HTTP {response.status}.")
         return data
 
-    def config(self):
+    def config(self, *, validate_token=True):
         try:
             config = Config(self.path)
             shared = config.data.get("backend_config")
@@ -56,12 +60,13 @@ class BackendClient:
                 if not isinstance(shared, str) or not shared:
                     raise ValueError("backend_config must point to a local backend configuration file.")
                 config = Config(config.local_path(shared))
-            config.token()
+            if validate_token:
+                config.token()
             return config
         except ValueError as error:
             raise OperationError("invalid_config", str(error)) from error
 
-    def _invoke(self, config, request_id, name, args, cancelled):
+    def check_health(self, config):
         health = self.request(config, "GET", "/health")
         if health.get("catalog") != CATALOG:
             raise OperationError(
@@ -69,6 +74,10 @@ class BackendClient:
                 f"This MCP server (facade {VERSION}) and the running backend ({health.get('backend_version')}) publish "
                 "different tools. Reconnect the MCP server (for example with /mcp in Claude Code) or restart the agent "
                 "so it loads the current tool list.")
+        return health
+
+    def _invoke(self, config, request_id, name, args, cancelled):
+        self.check_health(config)
         if cancelled.is_set():
             return None
         body = {"contract_version": CONTRACT_VERSION, "request_id": request_id, "operation": name,

@@ -113,13 +113,20 @@
                     ? location.href : el.ownerDocument.baseURI);
                 const publicHelp = url.protocol === "https:" &&
                     ["beacon.acumatica.com", "help.acumatica.com", "docs.acumatica.com"].includes(url.hostname);
+                const params = [...url.searchParams];
+                const screens = params.filter(([key]) => key.toLowerCase() === "screenid");
+                const pages = params.filter(([key]) => key.toLowerCase() === "pageid");
+                const wikiScreen = screens.length === 1 && screens[0][1].toLowerCase() === "showwiki";
+                const wikiMain = /\/Main(?:\.aspx)?$/i.test(url.pathname) && wikiScreen && pages.length === 1 &&
+                    /^[a-z0-9_~-]{1,128}$/i.test(pages[0][1]);
                 const internalHelp = inside(url) &&
-                    (/\/(?:[A-Za-z]*Wiki[A-Za-z]*|Help)(?:\/|\.aspx$|$)/i.test(url.pathname) ||
-                     url.searchParams.has("pageID") || el.getAttribute("href").startsWith("#"));
+                    (wikiMain || /\/(?:[A-Za-z]*Wiki[A-Za-z]*|Help)(?:\/|\.aspx$|$)/i.test(url.pathname) ||
+                     el.getAttribute("href").startsWith("#"));
                 if (url.username || url.password || !(internalHelp || publicHelp)) return null;
                 const kept = new URLSearchParams();
-                for (const [key, value] of url.searchParams) {
-                    if (/^(pageid|wikiname|contentid|section)$/i.test(key) && /^[a-z0-9_~-]{1,128}$/i.test(value)) {
+                for (const [key, value] of params) {
+                    if ((/^(pageid|wikiname|contentid|section)$/i.test(key) && /^[a-z0-9_~-]{1,128}$/i.test(value)) ||
+                        (key.toLowerCase() === "screenid" && wikiScreen)) {
                         kept.set(key, value);
                     }
                 }

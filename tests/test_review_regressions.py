@@ -180,6 +180,22 @@ class ActionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["operation"]["observation_id"], "running")
         self.tab.click.assert_awaited_once()
 
+    async def test_existing_long_run_notice_is_not_attributed_to_a_new_command(self):
+        notice = {"source": "longrun", "status": "in_progress", "message": "An earlier command", "elapsed": "00:00:01"}
+        visible = {"state": "observed", "screen_id": "AA100000", "observations": [notice]}
+        before = {**self.before, "operation": visible}
+        after = {**self.before, "operation": {**visible, "observations": [{**notice, "elapsed": "00:00:02"}]}}
+        self.ui.snapshot = AsyncMock(side_effect=[before, after])
+
+        async def sample_once(collect, done, **_):
+            current = await collect()
+            return current, done(current)
+
+        self.ui.wait = sample_once
+        result = await self.ui.invoke_action(self.tab.id, "AA100000", "Apply", screen_ref=self.ref)
+        self.assertEqual((result["state"], result["outcome"]), ("action_dispatched", "unknown"))
+        self.assertNotIn("operation", result)
+
     async def test_popup_dismissal_checks_the_reference_and_uses_one_escape(self):
         screen = {**self.before, "overlays": [{"ref": "owned", "dismissible": True}]}
         self.ui.snapshot = AsyncMock(return_value=screen)
@@ -786,12 +802,14 @@ class SearchTests(unittest.IsolatedAsyncioTestCase):
         tab.browser = SimpleNamespace(targets=AsyncMock(side_effect=[[], [], [(child, url)]]))
         sites = Sites(SimpleNamespace(get_tab=lambda _: tab), SimpleNamespace(data={}))
         sites.probe = AsyncMock(return_value={"base_url": BASE, "screen_id": "AA100000", "login_state": "signed_in"})
-        found = {"state": "help_topic_found", "article_revision": "a", "topic_point": {"x": 1, "y": 2}}
+        found = {"state": "help_topic_found", "article_revision": "a", "topic_point": {"x": 1, "y": 2},
+                 "topic_url": url + "&token=private"}
         sites.read_help_document = AsyncMock(return_value={"state": "section_observed", "url": url, "title": "Topic"})
         with patch("acumatica_proxy.sites.observe", new=AsyncMock(return_value=found)):
             pending = await sites.get_screen_help("t", topic="Topic", wait_ms=0)
             result = await sites.get_screen_help("t", topic="Topic", wait_ms=1000)
         self.assertEqual((pending["state"], result["state"]), ("help_pending", "section_observed"))
+        self.assertEqual(pending["url"], url)
         self.assertEqual(result["url"], url)
         tab.click.assert_awaited_once_with(found["topic_point"])
 

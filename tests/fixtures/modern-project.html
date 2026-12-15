@@ -26,6 +26,14 @@
             const screenId = params.get("ScreenId") || "PM301000";
             document.body.dataset.screenId = screenId;
             if (params.get("FixtureTenant") === "B") document.body.dataset.tenant = "Tenant Beta";
+            if (params.has("FixtureActionOperation")) {
+                renderActionOperation();
+                return;
+            }
+            if (params.has("FixtureMoreActions")) {
+                renderMoreActions(params.get("FixtureMoreActions"));
+                return;
+            }
             if (params.has("FixtureScrollAction")) {
                 app.innerHTML = '<div class="top-bar-cont"><button data-cmd="Reveal">Reveal options</button></div>' +
                     '<div data-screen-ready="true" style="height: 180vh"></div>';
@@ -271,7 +279,8 @@
                 if (!help.hidden) help.querySelector("iframe").srcdoc = '<article><h1>Projects</h1>' +
                     '<h2>Billing Settings</h2><p>Verify the billing period.</p>' +
                     '<h2>Related</h2><a href="/Demo/Help?PageID=guide&token=fixture-secret" ' +
-                    'target="_blank">Project guide</a></article>';
+                    'target="_blank">Project guide</a><a href="/Demo/Main?ScreenID=ShowWiki&amp;pageid=story&amp;token=fixture-secret" ' +
+                    'target="_blank">Project workflow</a></article>';
             };
             app.querySelector("#amount").ondblclick = ({currentTarget: cell}) => {
                 if (cell.firstElementChild) return;
@@ -348,6 +357,61 @@
                     window.open("Scripts/Trace/index.html", "_blank");
                 };
             };
+        }
+        function renderActionOperation() {
+            app.innerHTML = '<div class="top-bar-cont" data-screen-ready="true"><button data-cmd="RunCheck">Run check</button>' +
+                '<button data-cmd="RejectCheck">Reject check</button></div>';
+            const rack = document.createElement("div");
+            rack.className = "qp-informer-rack";
+            document.body.appendChild(rack);
+            app.querySelector('[data-cmd="RunCheck"]').onclick = () => {
+                rack.innerHTML = '<qp-longrun-indicator><div id="FixtureCheck_progress">Working</div></qp-longrun-indicator>';
+                setTimeout(() => {
+                    rack.innerHTML = '<qp-long-run><div class="qp-lr qp-status-completed">' +
+                        '<span class="qp-lr-message">Check completed</span></div></qp-long-run>';
+                }, 1800);
+            };
+            app.querySelector('[data-cmd="RejectCheck"]').onclick = () => {
+                rack.insertAdjacentHTML("beforeend", '<qp-informer><div class="qp-informer qp-status-error">' +
+                    '<span>Check rejected. password=fixture-secret</span></div></qp-informer>');
+            };
+        }
+        function renderMoreActions(openMenu) {
+            app.innerHTML = '<div class="top-bar-cont"><qp-tool-bar id="FormToolbar">' +
+                '<button class="qp-tool-bar-opener" id="FormToolbar_MenuOpener">Form More</button></qp-tool-bar></div>' +
+                '<qp-grid id="ItemsGrid"><qp-tool-bar id="GridToolbar">' +
+                '<button class="qp-tool-bar-opener" id="GridToolbar_MenuOpener">Grid More</button></qp-tool-bar></qp-grid>' +
+                '<qp-field data-field="LastCommand"><input value="0" readonly></qp-field>';
+            const result = app.querySelector('input');
+            function open(opener) {
+                document.querySelectorAll('.qp-tool-bar-menu').forEach(menu => menu.remove());
+                const menu = document.createElement('div');
+                const grid = opener.id.startsWith('Grid');
+                menu.id = `${opener.id}_menu_items`;
+                menu.className = 'qp-tool-bar-menu';
+                menu.innerHTML = '<div class="qp-tool-bar-menu-item qp-menu-label" data-cmd="">Corrections</div>' +
+                    '<div class="qp-tool-bar-menu-item qp-menu-item" data-cmd="' + (grid ? 'GridApply' : 'FormApply') +
+                    '" disabled="false"><span class="qp-menu-item qp-menu-text">Correct</span></div>' +
+                    '<div class="qp-tool-bar-menu-item qp-menu-item disabled" data-cmd="DisabledAction" disabled="true">Blocked</div>' +
+                    '<div disabled><div class="qp-tool-bar-menu-item qp-menu-item" data-cmd="Inherited" disabled="false">Inherited</div></div>' +
+                    '<div class="qp-tool-bar-menu-item qp-menu-item" data-cmd="AriaDisabled" aria-disabled="true" disabled="false">Aria disabled</div>' +
+                    '<div class="qp-tool-bar-menu-item qp-menu-item disabled" data-cmd="ClassDisabled" disabled="false">Class disabled</div>' +
+                    '<button role="menuitem" data-cmd="NativeDisabled" disabled="false">Native disabled</button>' +
+                    '<div class="qp-tool-bar-menu-item qp-menu-item" data-cmd="PolicyDenied" disabled="false">Restricted action</div>' +
+                    '<div class="qp-tool-bar-menu-item qp-menu-item" data-cmd="DuplicateA" disabled="false">Duplicate</div>' +
+                    '<div class="qp-tool-bar-menu-item qp-menu-item" data-cmd="DuplicateB" disabled="false">Duplicate</div>' +
+                    '<div class="qp-tool-bar-menu-item qp-menu-item" data-cmd="Covered" disabled="false">Covered</div>' +
+                    '<div style="position:relative; height:0"><div style="position:absolute; bottom:0; width:100%; height:24px"></div></div>';
+                menu.querySelectorAll('.qp-menu-item[data-cmd], button').forEach(row => {
+                    row.onclick = () => {
+                        result.value = `${Number(result.value.split(' ')[0]) + 1} ${row.dataset.cmd}`;
+                        menu.remove();
+                    };
+                });
+                document.body.appendChild(menu);
+            }
+            app.querySelectorAll('.qp-tool-bar-opener').forEach(opener => opener.onclick = () => open(opener));
+            if (openMenu) open(app.querySelector(openMenu === 'grid' ? '#GridToolbar_MenuOpener' : '#FormToolbar_MenuOpener'));
         }
         function renderFeature() {
             const active = localStorage.getItem("fixture-feature") === "true";

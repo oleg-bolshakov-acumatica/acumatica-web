@@ -1,4 +1,4 @@
-((options, inspectContext, textInput) => {
+((options, inspectContext, textInput, inspectOperation) => {
     const root = new URL(options.base);
     const trim = (value, limit = 256) => String(value ?? "").trim().slice(0, limit);
     const visible = (el) => Boolean(el && el.getClientRects().length &&
@@ -9,8 +9,12 @@
         return r.bottom > 0 && r.right > 0;
     };
     const all = (scope, selector) => Array.from(scope.querySelectorAll(selector)).filter(visible);
+    const customMenuRow = "div.qp-tool-bar-menu-item.qp-menu-item";
+    const menuRow = customMenuRow + ', [role="menuitem"]';
+    const toolbarPopup = '.qp-tool-bar-menu, [id$="_MenuOpener_menu_items"]';
+    // Modern UI writes a Boolean value to a custom row's disabled attribute.
     const disabled = (el) => !el || Boolean(el.disabled || el.readOnly ||
-        el.closest('[disabled], [aria-disabled="true"]') ||
+        el.closest(`[disabled]:not(${customMenuRow}[disabled="false"]), [aria-disabled="true"]`) ||
         (!el.matches(".qp-selector-link-text, a[href]") && el.closest("[readonly], .qp-selector-readonly")) ||
         el.matches(".disabled") || el.querySelector(":scope > .qp-tool-bar-button.disabled"));
     const inside = (url) => url.origin === root.origin &&
@@ -428,7 +432,7 @@
         return {point: null, ...(obstruction ? {obstruction} : {})};
     };
     const point = (el, scroll = true) => hitTest(el, scroll).point;
-    const locate = (el, detail = {}) => ({...(disabled(el) ? {point: null} : hitTest(el)),
+    const locate = (el, detail = {}, hit = el) => ({...(disabled(el) ? {point: null} : hitTest(hit)),
         availability: !el ? "missing" : disabled(el) ? "disabled" : "rendered", ...detail});
     const choiceState = (picker, requested, captions = []) => {
         if (!picker || picker.closest(".ReadOnly") || disabled(picker)) return {};
@@ -549,15 +553,20 @@
                 filterValue: el.getAttribute("data-filter-value"), sort: el.getAttribute("aria-sort")};
         });
     };
+    const popupOwner = popup => {
+        const linked = popup.id ? all(doc, "[aria-controls]").filter(el => el.getAttribute("aria-controls") === popup.id) : [];
+        const openerId = popup.id?.replace(/(?:_dd|_menu_items)$/, "");
+        const fromId = openerId && openerId !== popup.id ? all(doc, "#" + CSS.escape(openerId)) : [];
+        const owner = choose([...new Set([...linked, ...fromId])]);
+        return owner && scope.contains(owner) ? owner : null;
+    };
     const transientPopups = () => all(doc, ".drop-down__options-pane, .qp-tool-bar-menu, .qp-tabbar-menu")
-        .slice(0, 8).map(popup => {
-            const linked = popup.id ? all(doc, "[aria-controls]").filter(el => el.getAttribute("aria-controls") === popup.id) : [];
-            const openerId = popup.id?.replace(/(?:_dd|_menu_items)$/, "");
-            const fromId = openerId && openerId !== popup.id
-                ? all(doc, "#" + CSS.escape(openerId)) : [];
-            const owner = choose([...new Set([...linked, ...fromId])]);
-            return {popup, owner: owner && scope.contains(owner) ? owner : null};
-        });
+        .slice(0, 8).map(popup => ({popup, owner: popupOwner(popup)}));
+    const openToolbarMenus = () => all(doc, toolbarPopup)
+        .map(popup => ({popup, owner: popupOwner(popup)}))
+        .filter(({owner}) => owner?.matches(".qp-tool-bar-opener"));
+    const menuCommands = popup => all(popup, menuRow).filter(el => el.closest(toolbarPopup) === popup &&
+        !el.closest(".qp-menu-label, .qp-menu-empty-label"));
     const modalCancel = () => {
         const cancel = ownDialogButtons.filter(el => !disabled(el) && (dialogResult(el) === "cancel" ||
             modal?.matches(".filter-dialog, [data-grid-filter-dialog]") && /_cancel$/i.test(el.id)));
@@ -691,12 +700,14 @@
     };
     const {errors, warnings, truncated: validationTruncated} = validation();
     const processing = "#processing_dialog_status_message";
-    const processingVisible = docs.some(page => all(page, ".qp-lr.qp-status-inprocess, " + processing).length > 0);
-    const processingActive = docs.some(page => all(page, ".qp-lr.qp-status-inprocess, " + processing + ":not(" +
+    const activeLongRun = '.qp-lr.qp-status-inprocess, qp-longrun-indicator [id$="_progress"]';
+    const processingVisible = docs.some(page => all(page, activeLongRun + ", " + processing).length > 0);
+    const processingActive = docs.some(page => all(page, activeLongRun + ", " + processing + ":not(" +
         ".processing-dialog__processing-message--completed, .processing-dialog__processing-message--error)").length > 0);
     const screenKind = saveButtons.length || keyFields.length && (newRecord || Object.keys(record).length) ? "form" :
         gridOwners.length ? "grid" : fields.length ? "form" : "unknown";
     const common = {state, screen_id: topScreen, screen_view_ref: screenView, context, record, busy, modern,
+        ...(inspectOperation && state === "ready" ? {operation: inspectOperation(options.base)} : {}),
         ...(Object.keys(linkMapping).length ? {record_link_mapping: linkMapping} : {}), dialog: dialogLabel || null,
         foreground: textInput.foreground(),
         ...(processingVisible ? {processing_visible: true} : {}),
@@ -810,7 +821,7 @@
         const roleSelectors = {
             button: "button, qp-button, [role=button], [data-cmd]",
             link: "a[href], [role=link], .qp-selector-link-text",
-            tab: '[role=tab], .qp-tabbar-tab', menuitem: "[role=menuitem], .qp-tool-bar-menu-item",
+            tab: '[role=tab], .qp-tabbar-tab', menuitem: menuRow,
             checkbox: "input[type=checkbox], [role=checkbox]",
         };
         const everyRole = Object.values(roleSelectors).join(", ");
@@ -822,41 +833,52 @@
             }
             return false;
         };
-        const inScope = el => fallback ? (!options.container || inContainer(el)) : inDialog || (Boolean(actionGrid(el)) === (options.scope === "grid") &&
-            (!options.container || actionContainers(el).some(value => eq(value, options.container))));
+        const inActionContainer = el => !options.container || actionContainers(el).some(value => eq(value, options.container));
+        const inScope = el => fallback ? (inActionContainer(el) || inContainer(el)) :
+            inDialog || (Boolean(actionGrid(el)) === (options.scope === "grid") && inActionContainer(el));
         const matches = el => [el.getAttribute("data-cmd"), el.getAttribute("data-action"), el.getAttribute("itemid"), el.getAttribute("caption"),
             label(el), inDialog ? el.id : "", el.innerText].some(value => value && eq(value, options.command));
         const actionScope = el => inDialog ? "dialog" : actionGrid(el) ? "grid" :
             el.closest(toolbarSelector) && commandOwner(el).matches("[data-cmd], [data-action], [itemid]") ?
                 "form" : "other";
-        const locateCommand = items => items.filter(el => matches(el) && !disabled(el)).filter(
+        const exactCommands = items => items.filter(matches).filter(
             (el, _, entries) => !entries.some(other => other !== el && other.contains(el)));
-        const pool = fallback ? all(scope, roleSelectors[options.role] || everyRole) :
+        const controls = fallback ? all(scope, roleSelectors[options.role] || everyRole) :
             inDialog ? dialogButtons : buttons.filter(item => item.scope === options.scope).map(item => item.el);
-        const eligible = locateCommand(pool.filter(inScope));
+        const pool = controls.filter(el => !el.closest(toolbarPopup) && inScope(el));
+        const eligible = exactCommands(pool.filter(el => !disabled(el)));
         // A unique scoped command can be scrolled into view. Verify the hit after scrolling.
         const direct = fallback || eligible.length === 1 ? eligible : eligible.filter(el => point(el, false));
-        if (direct.length) {
-            const choice = choose(direct);
-            return {...common, ...locate(choice), action: actionIdentity(choice, actionScope(choice)),
-                dialog_result: inDialog ? dialogResult(choice) : "",
-                candidates: direct.slice(0, 8).map(command)};
+        const menus = openToolbarMenus().filter(({owner}) => inScope(owner));
+        const menuOwners = new Map();
+        if (!fallback || !options.role || options.role === "menuitem") {
+            for (const {popup, owner} of menus) {
+                for (const el of menuCommands(popup)) menuOwners.set(el, owner);
+            }
+        }
+        const candidates = [...direct, ...exactCommands([...menuOwners.keys()])];
+        if (candidates.length) {
+            const choice = choose(candidates);
+            const owner = menuOwners.get(choice);
+            const caption = choice?.matches(customMenuRow) && choice.querySelector(":scope > .qp-menu-text");
+            let identity = null;
+            if (choice) {
+                const resolvedScope = owner ? (inDialog ? "dialog" : actionGrid(owner) ? "grid" : "form") : actionScope(choice);
+                identity = actionIdentity(choice, resolvedScope);
+                if (owner) identity.menu_owner = owner.id || owner.getAttribute("aria-controls");
+            }
+            return {...common, ...locate(choice, {}, visible(caption) ? caption : choice), action: identity,
+                dialog_result: inDialog ? dialogResult(choice) : "", menu_ready: Boolean(menus.length),
+                candidates: candidates.slice(0, 8).map(command)};
         }
         if (fallback) {
-            const near = pool.filter(el => inScope(el) && [label(el), el.innerText].some(
+            const near = [...pool, ...menuOwners.keys()].filter(el => [label(el), el.innerText].some(
                 value => value && trim(value, 200).toLowerCase().includes(trim(options.command).toLowerCase())));
-            return {...common, candidates: near.slice(0, 8).map(el => trim(label(el) || el.innerText, 80))};
+            return {...common, ambiguous: false, candidates: near.slice(0, 8).map(el => trim(label(el) || el.innerText, 80))};
         }
-        if (inDialog) return common;
-        const menus = all(scope, ".qp-tool-bar-opener[id]").filter(inScope);
-        const opener = choose(menus);
-        if (!opener) return common;
-        const popup = doc.getElementById(opener.id + "_menu_items");
-        if (!visible(popup)) return {...common, opener: point(opener)};
-        const available = locateCommand(all(popup, ".qp-tool-bar-menu-item, [role=menuitem]"));
-        const choice = choose(available);
-        return {...common, menu_ready: true, point: point(choice), action: actionIdentity(choice, options.scope),
-            candidates: available.slice(0, 8).map(command)};
+        if (inDialog || menus.length) return {...common, menu_ready: Boolean(menus.length)};
+        const opener = choose(all(scope, ".qp-tool-bar-opener[id], .qp-tool-bar-opener[aria-controls]").filter(inScope));
+        return {...common, opener: disabled(opener) ? null : point(opener)};
     }
     if (options.want === "visible") {
         const hasContainer = (el) => [el.id, el.getAttribute("wg-container"), el.getAttribute("data-container")]
@@ -868,15 +890,20 @@
         if (!outer.length) return {...common, found: false};
         const selector = 'button, qp-button, a[href], .qp-selector-link-text, [role=button], [role=menuitem], [role=tab], [role=link], [data-cmd], ' +
             'input:not([type=hidden]):not([type=password]), select, textarea, [contenteditable=true]';
+        const menus = openToolbarMenus().filter(({owner}) => outer.some(area => area.contains(owner)));
+        const menuOwners = new Map(menus.flatMap(({popup, owner}) => menuCommands(popup).map(el => [el, owner])));
         const caption = el => (el.matches(editorSelector) ? label(el.closest("qp-field, [data-field]")) : "") ||
             (el.closest(".filter-dialog .sorts-and-filters .editors .drop-down__editor") ? "Filter condition" : "") ||
             label(el) || el.innerText;
-        const controls = outer.flatMap(area => all(area, selector)).filter((el, _, items) => !items.some(
+        const ordinary = outer.flatMap(area => all(area, selector)).filter(el => !el.closest(toolbarPopup));
+        const controls = [...menuOwners.keys(), ...ordinary].filter((el, _, items) => !items.some(
             other => other !== el && other.contains(el) && other.matches("button, qp-button, a[href], [role=button]")))
             .filter(el => safe(el) && trim(caption(el) || el.getAttribute("data-cmd") || el.id || el.name));
         const parts = [];
         let length = 0;
-        for (const area of outer) {
+        const textAreas = [...outer, ...menus.map(({popup}) => popup)
+            .filter(popup => !outer.some(area => area.contains(popup)))];
+        for (const area of textAreas) {
             const walker = doc.createTreeWalker(area.body || area, 4);
             for (let node = walker.nextNode(); node && length < 2200; node = walker.nextNode()) {
                 if (!node.textContent.trim() || !visible(node.parentElement) || !safe(node.parentElement) ||
@@ -888,11 +915,12 @@
         }
         return {...common, found: true, overlays: overlays(), text: trim(redact(parts.join("\n")), 2000),
             truncated: controls.length > 50 || length > 2000,
-            controls: controls.slice(0, 50).map(el => ({kind: el.getAttribute("role") ||
+            controls: controls.slice(0, 50).map(el => ({kind: (menuOwners.has(el) ? "menuitem" : el.getAttribute("role")) ||
                 (el.matches(".qp-selector-link-text") ? "link" : el.localName),
                 label: trim(redact(caption(el)), 120),
-                name: trim(redact(el.getAttribute("data-cmd") || el.id || el.name), 80),
-                container: container(el), ...(el.matches(textboxSelector) ? {editor_role: "textbox"} : {}),
+                name: trim(redact(menuOwners.has(el) ? command(el) : el.getAttribute("data-cmd") || el.id || el.name), 80),
+                container: menuOwners.has(el) ? trim(actionOwner(menuOwners.get(el))) : container(el),
+                ...(el.matches(textboxSelector) ? {editor_role: "textbox"} : {}),
                 enabled: !disabled(el),
                 ...(el.matches("input, select, textarea, [contenteditable=true]") ?
                     {value: trim(redact(el.type === "checkbox" ? String(el.checked) : el.value ?? el.innerText), 120)} : {})}))};

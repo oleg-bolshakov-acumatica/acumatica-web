@@ -10,6 +10,10 @@
     const text = (el, limit = 1200) => el?.innerText?.trim().slice(0, limit) || null;
     const statuses = {inprocess: "in_progress", completed: "completed", completedwithwarning: "completed_with_warning",
         aborted: "failed"};
+    const indicatorStatuses = {success: "completed", warning: "completed_with_warning", error: "failed"};
+    const indicatorProgress = 'qp-longrun-indicator [id$="_progress"]';
+    const indicatorResult = "qp-longrun-indicator .qp-lri";
+    const errorInformer = ".qp-informer-rack .qp-informer.qp-status-error";
     const dialog = 'ux-dialog, [role=dialog], #processingDialog';
     const login = 'input[type=password][id$=txtPass]';
     const statusMessage = "#processing_dialog_status_message";
@@ -36,6 +40,12 @@
                     message: text(banner.querySelector(".qp-lr-message")) ||
                         Array.from(banner.querySelectorAll("span:not(.qp-lr-timer)")).map(el => text(el, 400)).filter(Boolean).join(" ").slice(0, 1200)});
             }
+            for (const indicator of doc.querySelectorAll(indicatorProgress + ", " + indicatorResult)) {
+                if (!visible(indicator)) continue;
+                const state = Object.keys(indicatorStatuses).find(key => indicator.classList.contains("qp-status-" + key));
+                const status = indicator.matches(indicatorProgress) ? "in_progress" : indicatorStatuses[state];
+                if (status) observations.push({source: "longrun", status, message: text(indicator.querySelector(":scope > span"))});
+            }
             for (const panel of doc.querySelectorAll(statusMessage)) {
                 if (!visible(panel)) continue;
                 const message = text(panel);
@@ -50,6 +60,11 @@
                     warning ? "completed_with_warning" : "completed" : "in_progress";
                 observations.push({source: "processing_dialog", status, message, counts});
             }
+            for (const informer of doc.querySelectorAll(errorInformer)) {
+                if (visible(informer)) {
+                    observations.push({source: "informer", status: "failed", message: text(informer.querySelector(":scope > span"))});
+                }
+            }
         }
         return {state: observations.length ? "observed" : "no_observation", screen_id: screenID,
             observations: observations.slice(0, 6)};
@@ -63,7 +78,7 @@
     if (signature(first) !== prior) return {snapshot: first, wake: "changed_before_watch"};
     if (typeof MutationObserver !== "function") return {snapshot: first, wake: "unavailable"};
 
-    const statusOwners = `qp-long-run, ${statusMessage}, .processing-dialog__filters-button, ${login}, iframe#main`;
+    const statusOwners = `qp-long-run, qp-longrun-indicator, .qp-informer-rack, ${statusMessage}, .processing-dialog__filters-button, ${login}, iframe#main`;
     const element = node => node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
     const includesStatus = el => el && (el.matches(statusOwners) || el.querySelector(statusOwners));
     const relevant = record => {

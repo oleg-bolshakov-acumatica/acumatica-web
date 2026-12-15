@@ -39,6 +39,9 @@ class FixtureSite(BaseHTTPRequestHandler):
             content_type = "application/json"
             body = json_bytes({"version": {"acumaticaBuildVersion": "25.201.0050",
                                            "databaseVersion": "25.201.0042"}})
+        elif self.path.startswith("/Demo/Main?ScreenID=ShowWiki&pageid=story"):
+            content_type = "text/html"
+            body = b'<iframe id="main" src="/Demo/Wiki/ShowWiki.aspx?PageID=story"></iframe>'
         elif self.path.startswith("/Demo/Main"):
             content_type = "text/html"
             body = (ROOT / "tests" / "fixtures" / "modern-project.html").read_bytes()
@@ -53,6 +56,9 @@ class FixtureSite(BaseHTTPRequestHandler):
         elif self.path == "/Demo/Wiki/Loading.aspx":
             content_type = "text/html"
             body = b"<title>Loading</title><p>Loading article.</p>"
+        elif self.path == "/Demo/Wiki/ShowWiki.aspx?PageID=story":
+            content_type = "text/html"
+            body = b"<article><h1>Project workflow</h1><p>Verify the workflow state.</p></article>"
         elif self.path.startswith("/Demo/Wiki/ShowWiki.aspx"):
             content_type = "text/html"
             body = b"<article><h1>Project guide</h1><p>Use your project's billing settings.</p></article>"
@@ -244,6 +250,63 @@ class ProcessTests(unittest.TestCase):
         self.assertIn("status=invalid_url outcome=not_applied", logs)
         self.assertNotIn("fixture-secret", logs)
         self.assertNotIn("example.test", logs)
+
+    @unittest.skipUnless(os.name == "nt", "Windows PowerShell is required")
+    def test_workspace_smoke_checks_use_registered_facade_and_local_backend_configs(self):
+        workspace = self.directory / "codex"
+        workspace.mkdir()
+        powershell = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]
+        installed = subprocess.run([*powershell, str(ROOT / "deploy/Install-Workspace.ps1"),
+                                    "-Workspace", str(workspace), "-Client", "codex",
+                                    "-BackendPort", str(self.settings["port"])],
+                                   capture_output=True, timeout=30)
+        self.assertEqual(installed.returncode, 0, installed.stderr.decode(errors="replace"))
+        local = workspace / "web-proxy/.local"
+        actual = local / "config.json"
+        token = (self.directory / "token").read_text(encoding="ascii")
+        (local / "backend.token").write_text(token, encoding="ascii")
+        wrong_token = secrets.token_urlsafe(32)
+        (local / "wrong.token").write_text(wrong_token, encoding="ascii")
+        wrong = local / "wrong.json"
+        wrong.write_text(json.dumps({**self.settings, "token_file": "wrong.token"}), encoding="utf-8")
+        descriptor = local / "facade.json"
+        descriptor.write_text(json.dumps({"backend_config": wrong.name}), encoding="utf-8")
+        check = workspace / "web-mcp/scripts/Check-WebMcp.ps1"
+        registration = workspace / ".codex/config.toml"
+
+        def smoke(script, *args):
+            result = subprocess.run([*powershell, str(script), *args], cwd=self.directory,
+                                    capture_output=True, text=True, timeout=25)
+            self.assertNotIn(token, result.stdout + result.stderr)
+            self.assertNotIn(wrong_token, result.stdout + result.stderr)
+            return result
+
+        def target(result):
+            return json.loads(result.stdout.splitlines()[0])
+
+        offline = smoke(check)
+        self.assertEqual(offline.returncode, 0, offline.stderr)
+        self.assertEqual(Path(target(offline)["selected_config"]), actual)
+        unavailable = smoke(check, "-Invoke")
+        self.assertNotEqual(unavailable.returncode, 0)
+        self.assertIn("[backend_unavailable]", unavailable.stderr)
+        self.backend()
+        online = smoke(check, "-Invoke")
+        self.assertEqual(online.returncode, 0, online.stderr)
+        self.assertEqual(target(online)["endpoint"], f"127.0.0.1:{self.settings['port']}")
+        source = registration.read_text(encoding="utf-8")
+        registration.write_text(source.replace(".local/config.json", ".local/facade.json"), encoding="utf-8")
+        rejected = smoke(check, "-Invoke")
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn("[backend_auth_failed]", rejected.stderr)
+        self.assertEqual(Path(target(rejected)["backend_config"]), wrong)
+        owner = smoke(workspace / "web-proxy/scripts/Smoke-Test-WebProxy.ps1")
+        self.assertEqual(owner.returncode, 0, owner.stderr)
+        self.assertEqual(Path(target(owner)["backend_config"]), actual)
+        descriptor.write_text(json.dumps({"backend_config": actual.name}), encoding="utf-8")
+        recovered = smoke(check, "-Invoke")
+        self.assertEqual(recovered.returncode, 0, recovered.stderr)
+        self.assertEqual(Path(target(recovered)["backend_config"]), actual)
 
     def test_modern_protocol_and_backend_authentication(self):
         self.backend()
@@ -467,6 +530,22 @@ class ProcessTests(unittest.TestCase):
             reveal = facade.tool("invoke_action", tab_id=offscreen, screen_id="AA100002", command="Reveal",
                                  screen_ref=toolbar["ref"])
             self.assertEqual((reveal["state"], reveal["dialog"]), ("observed_transition", "Options"))
+            operation_tab = facade.tool("open_site", url=base + "Main?ScreenId=AA100004&FixtureActionOperation=1")["tab_id"]
+            operation_ref = facade.tool("inspect_screen", tab_id=operation_tab)["ref"]
+            operation_args = {"tab_id": operation_tab, "screen_id": "AA100004", "screen_ref": operation_ref}
+            running = facade.tool("invoke_action", **operation_args, command="RunCheck")
+            self.assertEqual((running["state"], running["operation"]["observations"][0]["status"]),
+                             ("operation_in_progress", "in_progress"))
+            completed = facade.tool("get_operation_status", tab_id=operation_tab,
+                                    after=running["operation"]["observation_id"], wait_ms=4000)
+            self.assertTrue(completed["observation_changed"])
+            self.assertEqual(completed["observations"], [
+                {"source": "longrun", "status": "completed", "message": "Check completed", "elapsed": None}])
+            failed = facade.tool("invoke_action", **operation_args, command="RejectCheck")
+            self.assertEqual(failed["state"], "operation_failed")
+            self.assertIn({"source": "informer", "status": "failed", "message": "Check rejected. password=[redacted]"},
+                          failed["operation"]["observations"])
+            self.assertNotIn("fixture-secret", json.dumps(failed))
             for path in ("opaque", "addressed", "href"):
                 masked = facade.tool("open_site", url=base + f"Main?ScreenId=AA100000&FixtureMaskedList={path}")["tab_id"]
                 facade.tool("set_tab_mode", tab_id=masked, mode="read_only")
@@ -513,6 +592,12 @@ class ProcessTests(unittest.TestCase):
             self.assertIn("/Help?PageID=guide", guide["url"])
             self.assertNotIn("fixture-secret", guide["url"])
             self.assertIn("billing settings", guide["excerpt"])
+            workflow = facade.tool("get_screen_help", tab_id=tab_id, topic="Project workflow", wait_ms=0)
+            self.assertEqual(workflow["url"], base + "Main?ScreenID=ShowWiki&pageid=story")
+            if workflow["state"] == "help_pending":
+                workflow = facade.tool("get_screen_help", tab_id=tab_id, topic="Project workflow")
+            self.assertEqual((workflow["state"], workflow["title"]), ("section_observed", "Project workflow"))
+            self.assertIn("Verify the workflow state.", workflow["excerpt"])
             self.assertEqual(facade.tool("get_screen_help", tab_id=tab_id, close=True)["state"], "help_closed")
             logs = facade.tool("read_trace", tab_id=tab_id)
             self.assertEqual(logs["entries"][0]["severity"], "error")
@@ -562,6 +647,95 @@ class ProcessTests(unittest.TestCase):
             pressed = facade.tool("press_control", **tab_args, label="Show Details", role="button",
                                   container="CustomArea", record_ref=visible["record_ref"])
             self.assertEqual((pressed["state"], pressed["dialog"]), ("observed_transition", "Details"))
+
+    @unittest.skipUnless(os.environ.get("ACUMATICA_TEST_CHROME"), "Set ACUMATICA_TEST_CHROME to run in installed Chrome")
+    def test_real_chrome_scopes_custom_more_actions(self):
+        site = ThreadingHTTPServer(("127.0.0.1", 0), FixtureSite)
+        self.addCleanup(site.server_close)
+        Thread(target=site.serve_forever, daemon=True).start()
+        self.addCleanup(site.shutdown)
+        base = f"http://127.0.0.1:{site.server_port}/Demo/"
+        url = base + "Main?ScreenId=AA100003&FixtureMoreActions="
+        profile = self.directory / "chrome-test"
+        self.settings.update(chrome_data_dirs=[str(profile)], site_base_urls=[base],
+                             action_policy={"deny": ["PolicyDenied"]})
+        self.save_settings()
+        self.start_chrome(profile, url)
+        self.backend()
+        with StdioSession(self.config_path) as facade:
+            tab_id = next(item["tab_id"] for item in facade.tool("list_sites")["sites"] if item["base_url"] == base)
+            args = {"tab_id": tab_id, "screen_id": "AA100003",
+                    "screen_ref": facade.tool("inspect_screen", tab_id=tab_id)["ref"]}
+            action = facade.tool("invoke_action", **args, command="FormApply")
+            self.assertEqual(action["state"], "observed_transition")
+            action = facade.tool("invoke_action", **args, command="GridApply", scope="grid", container="ItemsGrid")
+            self.assertEqual(action["state"], "observed_transition")
+            self.assertEqual(self.more_action_value(facade, tab_id), "2 GridApply")
+
+            tab_id = facade.tool("open_site", url=url + "form")["tab_id"]
+            args.update(tab_id=tab_id, screen_ref=facade.tool("inspect_screen", tab_id=tab_id)["ref"])
+            visible = facade.tool("read_visible", tab_id=tab_id, scope="container", container="FormToolbar")
+            items = {item["name"]: item for item in visible["controls"]}
+            self.assertIn("Corrections", visible["text"])
+            self.assertNotIn("Corrections", {item["label"] for item in items.values()})
+            self.assertEqual((items["FormApply"]["label"], items["FormApply"]["kind"], items["FormApply"]["container"]),
+                             ("Correct", "menuitem", "FormToolbar"))
+            self.assertTrue(items["FormApply"]["enabled"])
+            for name in ("DisabledAction", "Inherited", "AriaDisabled", "ClassDisabled", "NativeDisabled"):
+                self.assertFalse(items[name]["enabled"], name)
+
+            for command, label, error in (("DisabledAction", "Blocked", "control_unavailable"),
+                                          ("Covered", "Covered", "control_unavailable"),
+                                          ("Duplicate", "Duplicate", "ambiguous_control"),
+                                          ("PolicyDenied", "Restricted action", "action_restricted")):
+                for tool, target in (("invoke_action", {"command": command}),
+                                     ("press_control", {"label": label, "role": "menuitem"})):
+                    with self.subTest(tool=tool, error=error):
+                        with self.assertRaises(OperationError) as failure:
+                            facade.tool(tool, **args, **target, container="FormToolbar")
+                        self.assertEqual((failure.exception.details["code"], failure.exception.details["outcome"]),
+                                         (error, "not_applied"))
+                        if command == "DisabledAction":
+                            self.assertEqual(failure.exception.details["availability"], "disabled")
+            with self.assertRaises(OperationError) as failure:
+                facade.tool("press_control", **args, label="Correc", role="menuitem", container="FormToolbar")
+            self.assertEqual(failure.exception.details["code"], "control_unavailable")
+            self.assertEqual(failure.exception.details.get("candidates"), ["Correct"])
+            with self.assertRaises(OperationError) as failure:
+                facade.tool("press_control", **args, label="Correct", role="menuitem", container="ItemsGrid")
+            self.assertEqual(failure.exception.details["code"], "control_unavailable")
+            stale_ref = {**args["screen_ref"], "context": {**args["screen_ref"]["context"], "branch": "OTHER"}}
+            stale = {**args, "screen_ref": stale_ref}
+            for tool, target in (("invoke_action", {"command": "FormApply"}),
+                                 ("press_control", {"label": "Correct", "role": "menuitem"})):
+                with self.assertRaises(OperationError) as failure:
+                    facade.tool(tool, **stale, **target)
+                self.assertEqual(failure.exception.details["code"], "stale_reference")
+            self.assertEqual(self.more_action_value(facade, tab_id), "0")
+            action = facade.tool("press_control", **args, label="Correct", role="menuitem", container="FormToolbar")
+            self.assertEqual((action["state"], action["path"]), ("observed_transition", "fallback"))
+            self.assertEqual(self.more_action_value(facade, tab_id), "1 FormApply")
+
+            tab_id = facade.tool("open_site", url=url + "grid")["tab_id"]
+            args.update(tab_id=tab_id, screen_ref=facade.tool("inspect_screen", tab_id=tab_id)["ref"])
+            action = facade.tool("press_control", **args, label="Correct", role="menuitem", container="ItemsGrid")
+            self.assertEqual(action["state"], "observed_transition")
+            self.assertEqual(self.more_action_value(facade, tab_id), "1 GridApply")
+
+            tab_id = facade.tool("open_site", url=url + "form")["tab_id"]
+            args.update(tab_id=tab_id, screen_ref=facade.tool("inspect_screen", tab_id=tab_id)["ref"])
+            facade.tool("set_tab_mode", tab_id=tab_id, mode="read_only")
+            for tool, target in (("invoke_action", {"command": "FormApply"}),
+                                 ("press_control", {"label": "Correct", "role": "menuitem"})):
+                with self.assertRaises(OperationError) as failure:
+                    facade.tool(tool, **args, **target)
+                self.assertEqual(failure.exception.details["code"], "read_only_tab")
+            self.assertEqual(self.more_action_value(facade, tab_id), "0")
+
+    @staticmethod
+    def more_action_value(facade, tab_id):
+        result = facade.tool("inspect_screen", tab_id=tab_id, target={"kind": "fields", "name": "LastCommand"})
+        return result["fields"][0]["value"]
 
     def check_dialog_grid_checkboxes(self, facade, args, record_ref, form_grid, control):
         tab_id = args["tab_id"]

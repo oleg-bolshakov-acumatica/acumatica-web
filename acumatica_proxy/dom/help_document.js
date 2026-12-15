@@ -1,8 +1,9 @@
 ((path, topic) => {
     if (location.pathname !== path) return {};
     let page = document;
+    const wikiMain = /\/Main(?:\.aspx)?$/i.test(path);
     try {
-        const frame = document.querySelector("iframe#help")?.contentDocument;
+        const frame = document.querySelector(wikiMain ? "iframe#main" : "iframe#help")?.contentDocument;
         if (frame && new URL(frame.URL).origin === location.origin && frame.body?.innerText.trim()) page = frame;
     } catch {
         // The article frame is outside the verified origin.

@@ -167,16 +167,23 @@ class Modern:
                 (tab.navigation_epoch, tab.network_epoch) and not tab.network and
                 (self.profile == "read_only" or tab.target_id in tab.browser.read_only_targets)):
             payload["linked_record"] = link["proof"]
-        result = await tab.evaluate(f"({SCRIPT})({json_bytes(payload).decode()}, {CONTEXT_SCRIPT}, {DOM_TEXT_INPUT})",
+        operation_script = "null"
+        if payload.pop("track_operation", False):
+            from .diagnostics import STATUS
+            operation_script = STATUS
+        result = await tab.evaluate(f"({SCRIPT})({json_bytes(payload).decode()}, {CONTEXT_SCRIPT}, {DOM_TEXT_INPUT}, "
+                                    f"{operation_script})",
                                     origin=origin_for(parse_url(base)))
         if not isinstance(result, dict):
             raise OperationError("screen_unavailable", "Wait for the Modern UI screen to finish loading.")
         return result
 
-    async def snapshot(self, tab, base, target=None, *, visible_editor=None):
+    async def snapshot(self, tab, base, target=None, *, visible_editor=None, track_operation=False):
         options = {"target": target} if target else {}
         if visible_editor:
             options["visible_editor"] = visible_editor
+        if track_operation:
+            options["track_operation"] = True
         data = await self.read(tab, base, "snapshot", **options)
         if data.get("blank_candidate") and not tab.network and not tab.draft:
             await asyncio.sleep(0.08)
@@ -223,6 +230,12 @@ class Modern:
         if shared and data.get("blank_form"):
             result.update(form="blank", hint="Use the rendered record key or navigation to open a record, or call new_record.")
         result["tab_id"] = tab.id
+        if operation := result.get("operation"):
+            from .diagnostics import describe_operation
+            if operation.get("screen_id") == result["screen_id"]:
+                result["operation"] = describe_operation(operation, tab.navigation_epoch)
+            else:
+                del result["operation"]
         return result
 
     def present(self, result, detail="summary"):
@@ -312,9 +325,11 @@ class Modern:
         Modern.require_ready(data, allow_dialog=allow_dialog)
         if not data.get("point"):
             choices = data.get("candidates", [])
-            if len(choices) > 1:
+            if data.get("ambiguous", len(choices) > 1):
                 raise OperationError("ambiguous_control", f"Several controls match {name}.", candidates=choices)
             evidence = {key: data[key] for key in ("obstruction", "availability") if data.get(key)}
+            if choices:
+                evidence["candidates"] = choices
             raise OperationError("control_unavailable", f"The {name} control is unavailable or covered.", **evidence)
         return data["point"]
 
@@ -534,6 +549,8 @@ class Modern:
 
     async def invoke_action(self, tab_id, screen_id, command, scope="form", container=None, record_ref=None,
                             expect=None, role=None, screen_ref=None):
+        from .diagnostics import status_signature
+
         screen_id = screen_id.upper()
         self.check_command(tab_id, command, scope)
         if scope == "grid" and not container:
@@ -541,7 +558,7 @@ class Modern:
         tab = self.tab(tab_id)
         async with tab.lock:
             base = await self.current_base(tab)
-            before = await self.snapshot(tab, base)
+            before = await self.snapshot(tab, base, track_operation=True)
             self.require_ready(before, allow_dialog=scope in ("dialog", "visible"))
             if before["screen_id"] != screen_id:
                 raise OperationError("screen_changed", "Inspect the current screen and supply its ScreenID.")
@@ -593,7 +610,8 @@ class Modern:
                     break
                 except OperationError as error:
                     # A control can be covered for a moment while the screen rerenders.
-                    if error.details["code"] != "control_unavailable" or attempt == 3:
+                    if (error.details["code"] != "control_unavailable" or attempt == 3 or
+                            error.details.get("availability") == "disabled"):
                         raise
                     await asyncio.sleep(0.4)
                     choice = await read()
@@ -618,7 +636,10 @@ class Modern:
                 wanted = (expect["field"], self.expected_value(expect["value"]))
             prior_field = self.find_field(before, wanted[0]) if wanted else None
             can_confirm = prior_field is not None and not self.field_matches(prior_field, wanted[1])
-            baseline = await self.action_operation(tab, base, screen_id) if wanted else None
+            baseline = before.get("operation") or (await self.action_operation(tab, base, screen_id) if wanted else None)
+            previous_operations = status_signature(before["operation"])[2] if before.get("operation") else []
+            epoch_before = tab.navigation_epoch
+            operation_result = None
             if hasattr(tab.browser, "target_sequence"):
                 tab.action_navigation = {"epoch": tab.navigation_epoch, "screen": screen_id, "started": perf_counter(),
                                          "sequence": tab.browser.target_sequence, "window_requests": tab.window_requests,
@@ -640,6 +661,21 @@ class Modern:
                 return item.get("dialog_ref") != dialog_ref or item.get("dialog") != dialog
 
             def transition(item):
+                nonlocal operation_result
+                operation = item.get("operation")
+                if operation and item["state"] == "ready" and not item.get("dialog") and same_record(item) and (
+                        tab.navigation_epoch == epoch_before):
+                    remaining = previous_operations.copy()
+                    new_statuses = set()
+                    for entry in status_signature(operation)[2]:
+                        if entry in remaining:
+                            remaining.remove(entry)
+                        else:
+                            new_statuses.add(entry["status"])
+                    for status in ("failed", "in_progress", "completed_with_warning", "completed"):
+                        if status in new_statuses:
+                            operation_result = (status, operation)
+                            return True
                 if close_expected:
                     return item["state"] == "ready" and (
                         dialog_changed(item) or bool(item.get("errors") and item["errors"] != before["errors"])
@@ -695,7 +731,7 @@ class Modern:
                     attempted = True
                     await tab.click(point)
                 click = "sent"
-                after, observed = await self.wait(lambda: self.snapshot(tab, base), transition,
+                after, observed = await self.wait(lambda: self.snapshot(tab, base, track_operation=True), transition,
                                                   seconds=10 if wanted else 8 if dialog else 2.5)
             except OperationError:
                 if not attempted:
@@ -711,6 +747,14 @@ class Modern:
                 self.observe_dialog_reply(tab, after)
             if after and after["state"] in TERMINAL:
                 return {**output, "state": after["state"], "outcome": "unknown", "screen": compact(after)}
+            if operation_result:
+                status, operation = operation_result
+                tab.unconfirmed_action = None
+                result = {**output, "state": "operation_" + status, "outcome": "unknown",
+                          "operation": {**operation, "correlation": "visible_after_dispatch"}}
+                if status == "in_progress":
+                    result["hint"] = "Follow the operation with get_operation_status on this tab and observation_id."
+                return result
             processing = (wanted and after and after.get("processing_visible") and not before.get("processing_visible")
                           and not expectation_met(after))
             if not observed or not after or processing:

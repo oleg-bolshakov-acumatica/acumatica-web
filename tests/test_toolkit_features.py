@@ -294,7 +294,7 @@ class FallbackTests(unittest.TestCase):
         context = dict.fromkeys(("tenant", "company", "branch"))
         reference = {"tab_id": ui.tab("t").id, "screen_id": "AB123456", "base_url": "http://example.test/", "context": context}
 
-        async def snapshot(tab, base):
+        async def snapshot(tab, base, *, track_operation=False):
             return {"state": "ready", "screen_id": "AB123456", "record_ref": None, "context": context}
 
         async def read(*args, **kwargs):

@@ -67,12 +67,18 @@ def help_url(value, base):
     except ValueError:
         return None
     same_site = origin_for(parts) == origin_for(parse_url(base)) and parts.path.startswith(urlsplit(base).path)
-    if not ((same_site and re.search(r"/(?:wiki|help)(?:/|[^/]*\.aspx$|$)", parts.path, re.I)) or
+    params = parse_qsl(parts.query[:2000], keep_blank_values=True)
+    screens = [item.lower() for name, item in params if name.lower() == "screenid"]
+    pages = [item for name, item in params if name.lower() == "pageid"]
+    wiki_screen = screens == ["showwiki"]
+    wiki_main = (wiki_screen and len(pages) == 1 and re.fullmatch(r"[a-zA-Z0-9_~-]{1,128}", pages[0]) and
+                 re.search(r"/Main(?:\.aspx)?$", parts.path, re.I))
+    if not ((same_site and (wiki_main or re.search(r"/(?:wiki|help)(?:/|[^/]*\.aspx$|$)", parts.path, re.I))) or
             (parts.scheme == "https" and parts.hostname in PUBLIC_HELP)):
         return None
-    query = [(name, item) for name, item in parse_qsl(parts.query[:2000])
-             if name.lower() in {"pageid", "wikiname", "contentid", "section"} and
-             re.fullmatch(r"[a-zA-Z0-9_~-]{1,128}", item)]
+    query = [(name, item) for name, item in params
+             if (name.lower() in {"pageid", "wikiname", "contentid", "section"} and
+                 re.fullmatch(r"[a-zA-Z0-9_~-]{1,128}", item)) or (name.lower() == "screenid" and wiki_screen)]
     anchor = parts.fragment if re.fullmatch(r"[a-zA-Z0-9_~-]{1,120}", parts.fragment) else ""
     return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), anchor))
 
@@ -453,7 +459,11 @@ class Sites:
                 return {"state": "help_targets_ambiguous"}
             return None
 
-        return await wait_for(sample, bool, wait_ms / 1000) or {"state": "help_pending"}
+        observed = await wait_for(sample, bool, wait_ms / 1000)
+        if observed:
+            return observed
+        url = help_url(request["before"].get("topic_url"), base)
+        return {"state": "help_pending", **({"url": url} if url else {})}
 
     @staticmethod
     async def read_help_document(tab, url, *, topic, seconds=3.5):
