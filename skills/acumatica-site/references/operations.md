@@ -27,6 +27,8 @@ Read `overlays` from `read_visible` or `diagnose_screen`. For an observed dismis
 
 When the user authorizes discarding the current changes, use the rendered Cancel or pass `refresh=true`, `discard_changes=true`, and the verified current `record_ref` to `open_screen`. For a stuck dialog, add the current `ref.dialog_ref` as `abandon_dialog_ref`. A successful reload confirms discard of local UI changes. Check the previous operation and affected record when `previous_outcome` is unknown. A callback can have changed the server record before the reload.
 
+For `dialog_kind: "native"` with a `beforeunload` prompt, use `recovery_record_ref` for an authorized guarded discard when it matches the intended record. The backend first stays on the originating page and verifies its record before requesting the reload. For `dialog_kind: "rendered"`, read the dialog's own message and use its applicable guarded reply. A separate tab can support a reread while the originating draft or operation awaits recovery.
+
 After one safe recovery attempt, use a fresh observation to choose the next action. When there is no verified exit, report the tab, active scope, and unsaved draft, then obtain the user's decision before discarding it.
 
 ## Enable or disable a feature

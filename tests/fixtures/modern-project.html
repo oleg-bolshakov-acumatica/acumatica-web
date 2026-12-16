@@ -67,6 +67,14 @@
                 renderFeature();
                 return;
             }
+            if (params.has("FixtureRecordOperations")) {
+                renderRecordOperations(params.has("FixtureMultiSelection"));
+                return;
+            }
+            if (params.has("FixtureEditors")) {
+                renderEditors();
+                return;
+            }
             if (params.has("FixtureCard")) {
                 current = {id: "MCP0001", description: "Control fixture", template: "STANDARD", billing: "On Demand"};
                 card(false);
@@ -412,6 +420,188 @@
             }
             app.querySelectorAll('.qp-tool-bar-opener').forEach(opener => opener.onclick = () => open(opener));
             if (openMenu) open(app.querySelector(openMenu === 'grid' ? '#GridToolbar_MenuOpener' : '#FormToolbar_MenuOpener'));
+        }
+        function renderEditors() {
+            const key = "fixture-record-editors";
+            const record = JSON.parse(localStorage.getItem(key) || '{"Question":"Original question","Answer":"Original answer","Choice":""}');
+            app.innerHTML = '<div class="top-bar-cont"><button data-cmd="Save" disabled>Save</button></div>' +
+                '<qp-field data-field="Ref" data-record-key="true"><input value="DOC-EDITOR" readonly></qp-field>' +
+                '<qp-field data-field="Choice"><label for="choice-input">Choice</label><input id="choice-input">' +
+                '<button data-lookup>Pick</button></qp-field>' +
+                '<qp-caption caption="Question"></qp-caption><qp-rich-text-editor id="Question"><div class="qp-rte-control">' +
+                '<div class="qp-rte-toolbar"><input name="format$text" value="Paragraph"></div>' +
+                '<div class="qp-rte-body"><iframe title="Question body" style="width:400px;height:100px"></iframe></div>' +
+                '</div></qp-rich-text-editor>' +
+                '<qp-caption caption="Answer"></qp-caption><qp-rich-text-editor id="Answer">' +
+                '<div class="qp-rte-body"><div contenteditable="true" style="min-height:40px"></div></div></qp-rich-text-editor>' +
+                '<qp-caption caption="Isolated notes"></qp-caption><qp-rich-text-editor id="Isolated">' +
+                '<div class="qp-rte-body"><iframe title="Isolated notes body" sandbox="" ' +
+                'srcdoc="&lt;body contenteditable=true&gt;Isolated editor&lt;/body&gt;"></iframe></div></qp-rich-text-editor>';
+            document.body.dataset.dirty = "false";
+            const save = app.querySelector('[data-cmd="Save"]');
+            const choice = app.querySelector('[data-field="Choice"]');
+            const input = choice.querySelector("input");
+            const captions = {"CODE-A": "Visible Alpha", "CODE-B": "Visible Beta"};
+            function applyChoice() {
+                choice.dataset.selectedKey = record.Choice;
+                input.value = captions[record.Choice] || "";
+            }
+            function update(name, value) {
+                if (record[name] === value) return;
+                record[name] = value;
+                document.body.dataset.dirty = "true";
+                save.disabled = false;
+            }
+            function restoreText(element, value) {
+                const doc = element.ownerDocument;
+                element.replaceChildren(...value.split("\n").flatMap((line, index) =>
+                    index ? [doc.createElement("br"), doc.createTextNode(line)] : [doc.createTextNode(line)]));
+            }
+            applyChoice();
+            choice.querySelector("button").onclick = () => {
+                app.insertAdjacentHTML("beforeend", '<section role="dialog" aria-label="Choose item"><qp-grid data-grid-name="Options">' +
+                    '<table><thead><tr><th role="columnheader" key="Caption">Caption</th>' +
+                    '<th role="columnheader" key="Description">Description</th></tr></thead><tbody></tbody></table></qp-grid></section>');
+                const panel = app.querySelector('[role="dialog"]');
+                for (const [id, caption] of Object.entries(captions)) {
+                    const row = panel.querySelector("tbody").insertRow();
+                    row.dataset.rowKey = id;
+                    row.insertCell().textContent = caption;
+                    row.insertCell().textContent = `Description for ${caption}`;
+                    row.ondblclick = () => { update("Choice", id); applyChoice(); panel.remove(); };
+                }
+            };
+            const answer = app.querySelector('#Answer [contenteditable]');
+            restoreText(answer, record.Answer);
+            answer.onblur = () => update("Answer", answer.innerText.trim());
+            const frame = app.querySelector('#Question iframe');
+            frame.onload = () => {
+                const body = frame.contentDocument.body;
+                restoreText(body, record.Question);
+                body.onblur = frame.onblur = () => update("Question", body.innerText.trim());
+            };
+            frame.srcdoc = '<body contenteditable="true" style="min-height:80px"></body>';
+            save.onclick = () => {
+                localStorage.setItem(key, JSON.stringify(record));
+                document.body.dataset.dirty = "false";
+                document.body.dataset.saveStatus = "saved";
+                save.disabled = true;
+            };
+        }
+        function renderRecordOperations(multiSelection) {
+            const editor = new URL(location.href).searchParams.get("FixtureEditor");
+            const key = "fixture-record-operations" + (editor || "");
+            let lines = JSON.parse(localStorage.getItem(key) || '[{"ID":"A","Qty":"10"},{"ID":"B","Qty":"20"}]');
+            if (lines === null) {
+                app.innerHTML = '<qp-grid id="Documents" data-total-rows="1"><table><thead>' +
+                    '<tr><th role="columnheader" key="Ref">Reference</th></tr></thead>' +
+                    '<tbody><tr><td>OTHER</td></tr></tbody></table></qp-grid>';
+                return;
+            }
+            if (editor && !localStorage.getItem(key)) lines[0].Qty = editor === "duration" ? "0h 00m" : "01/01/2026";
+            app.innerHTML = '<div class="top-bar-cont"><button data-cmd="Save" disabled>Save</button>' +
+                '<button data-cmd="Delete">Delete</button><button data-cmd="ShowResult">Show result</button>' +
+                '<button data-cmd="AttemptNavigation">Attempt navigation</button></div>' +
+                '<qp-field data-field="Ref" data-record-key="true"><input value="DOC-1" readonly></qp-field>' +
+                '<qp-tabbar id="DocumentTabs"><div class="qp-tabbar">' +
+                '<button class="qp-tabbar-tab qp-tabbar-active" tabid="SummaryTab">Summary</button>' +
+                '<button class="qp-tabbar-tab" tabid="LinesTab">Lines</button></div>' +
+                '<qp-tab id="LinesTab" hidden><qp-grid id="Lines"><div role="toolbar">' +
+                '<button data-cmd="insert">Add row</button><button data-cmd="delete">Delete row</button></div>' +
+                '<table><thead><tr><th class="row-selector"></th><th role="columnheader" key="ID">ID</th>' +
+                '<th role="columnheader" key="Qty">Quantity</th></tr></thead><tbody></tbody></table>' +
+                '<div data-empty-grid hidden>No rows</div></qp-grid></qp-tab></qp-tabbar>';
+            document.body.dataset.dirty = "false";
+            const grid = app.querySelector("#Lines");
+            const panel = app.querySelector("#LinesTab");
+            const save = app.querySelector('[data-cmd="Save"]');
+            const headers = app.querySelectorAll(".qp-tabbar-tab");
+            let active = "A";
+            function select(header) {
+                for (const candidate of headers) candidate.classList.toggle("qp-tabbar-active", candidate === header);
+                panel.hidden = header.getAttribute("tabid") !== panel.id;
+            }
+            for (const header of headers) header.onclick = () => select(header);
+            function dirty() {
+                save.disabled = false;
+                document.body.dataset.dirty = "true";
+            }
+            function renderLines() {
+                grid.dataset.totalRows = lines.length;
+                const tbody = grid.querySelector("tbody");
+                tbody.replaceChildren();
+                grid.querySelector("[data-empty-grid]").hidden = lines.length > 0;
+                for (const [index, item] of lines.entries()) {
+                    const row = tbody.insertRow();
+                    row.dataset.index = index;
+                    row.classList.toggle("active", item.ID === active);
+                    row.classList.toggle("selected", multiSelection);
+                    const selector = row.insertCell();
+                    selector.className = "row-selector";
+                    selector.textContent = "○";
+                    selector.onclick = () => { active = item.ID; renderLines(); };
+                    row.insertCell().textContent = item.ID;
+                    const qty = row.insertCell();
+                    qty.textContent = item.Qty;
+                    qty.ondblclick = () => {
+                        if (qty.querySelector("input")) return;
+                        const input = document.createElement("input");
+                        input.setAttribute("data-grid-editor", "");
+                        input.value = item.Qty;
+                        if (editor) {
+                            const inline = document.createElement("qp-inline-field");
+                            inline.className = editor === "duration" ? "qp-time-span-inline" : "qp-datetime-edit-inline";
+                            inline.appendChild(input);
+                            qty.replaceChildren(inline);
+                        } else qty.replaceChildren(input);
+                        input.onblur = () => {
+                            item.Qty = editor === "duration" ? input.value.replace(/\s([0-9])m$/, " 0$1m") : input.value;
+                            qty.textContent = item.Qty;
+                            dirty();
+                        };
+                        input.focus();
+                    };
+                }
+            }
+            grid.querySelector('[data-cmd="insert"]').onclick = () => {
+                active = "NEW";
+                lines.push({ID: active, Qty: "0"});
+                renderLines();
+                dirty();
+            };
+            grid.querySelector('[data-cmd="delete"]').onclick = () => {
+                const selected = multiSelection ? lines : lines.filter(item => item.ID === active);
+                lines = lines.filter(item => !selected.includes(item));
+                renderLines();
+                dirty();
+            };
+            save.onclick = () => {
+                localStorage.setItem(key, JSON.stringify(lines));
+                document.body.dataset.dirty = "false";
+                document.body.dataset.saveStatus = "saved";
+                save.disabled = true;
+                select(headers[0]);
+            };
+            app.querySelector('[data-cmd="Delete"]').onclick = () => {
+                app.insertAdjacentHTML("beforeend", '<section role="dialog" aria-label="Confirm Action">' +
+                    '<p>Discard changes and delete the document?</p><button dialog-result="yes" data-cmd="Confirm">Confirm</button></section>');
+                app.querySelector('[data-cmd="Confirm"]').onclick = () => {
+                    localStorage.setItem(key, "null");
+                    renderRecordOperations(false);
+                };
+            };
+            app.querySelector('[data-cmd="ShowResult"]').onclick = () => {
+                app.insertAdjacentHTML("beforeend", '<section role="dialog" aria-label="Processing">' +
+                    '<div id="processing_dialog_status_message" class="processing-dialog__processing-message--completed">' +
+                    'Completed</div><div class="processing-dialog__footer"><qp-button id="processing_dialog_close">' +
+                    '<button>Close</button></qp-button></div></section>');
+                app.querySelector('#processing_dialog_close button').onclick = () => app.querySelector('[role="dialog"]').remove();
+            };
+            app.querySelector('[data-cmd="AttemptNavigation"]').onclick = () => {
+                window.addEventListener("beforeunload", event => { event.preventDefault(); event.returnValue = true; });
+                location.href = "?ScreenId=AA100099&FixtureRecordOperations=1";
+            };
+            renderLines();
         }
         function renderFeature() {
             const active = localStorage.getItem("fixture-feature") === "true";

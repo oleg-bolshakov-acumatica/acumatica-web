@@ -722,6 +722,12 @@ class ProcessTests(unittest.TestCase):
             self.assertEqual(action["state"], "observed_transition")
             self.assertEqual(self.more_action_value(facade, tab_id), "1 GridApply")
 
+            tab_id = facade.tool("open_site", url=url)["tab_id"]
+            args.update(tab_id=tab_id, screen_ref=facade.tool("inspect_screen", tab_id=tab_id)["ref"])
+            facade.tool("press_control", **args, label="FormToolbar_MenuOpener", role="button")
+            menu = facade.tool("read_visible", tab_id=tab_id)
+            self.assertTrue(any(control["name"] == "FormApply" for control in menu["controls"]))
+
             tab_id = facade.tool("open_site", url=url + "form")["tab_id"]
             args.update(tab_id=tab_id, screen_ref=facade.tool("inspect_screen", tab_id=tab_id)["ref"])
             facade.tool("set_tab_mode", tab_id=tab_id, mode="read_only")
@@ -731,6 +737,132 @@ class ProcessTests(unittest.TestCase):
                     facade.tool(tool, **args, **target)
                 self.assertEqual(failure.exception.details["code"], "read_only_tab")
             self.assertEqual(self.more_action_value(facade, tab_id), "0")
+
+    @unittest.skipUnless(os.environ.get("ACUMATICA_TEST_CHROME"), "Set ACUMATICA_TEST_CHROME to run in installed Chrome")
+    def test_real_chrome_verifies_off_tab_save_and_exact_delete(self):
+        site = ThreadingHTTPServer(("127.0.0.1", 0), FixtureSite)
+        self.addCleanup(site.server_close)
+        Thread(target=site.serve_forever, daemon=True).start()
+        self.addCleanup(site.shutdown)
+        base = f"http://127.0.0.1:{site.server_port}/Demo/"
+        url = base + "Main?ScreenId=AA100004&FixtureRecordOperations=1"
+        profile = self.directory / "chrome-test"
+        self.settings.update(chrome_data_dirs=[str(profile)], site_base_urls=[base])
+        self.save_settings()
+        self.start_chrome(profile, url)
+        self.backend()
+        with StdioSession(self.config_path) as facade:
+            tab_id = next(item["tab_id"] for item in facade.tool("list_sites")["sites"] if item["base_url"] == base)
+            args = {"tab_id": tab_id, "screen_id": "AA100004"}
+
+            def lines():
+                facade.tool("select_tab", **args, tab_name="LinesTab", container="DocumentTabs")
+                snapshot = facade.tool("inspect_screen", tab_id=args["tab_id"])
+                return snapshot["record_ref"], {**snapshot["ref"], "name": "Lines"}
+
+            record_ref, grid_ref = lines()
+            edited = facade.tool("set_grid_cell", tab_id=tab_id, grid_ref=grid_ref, key={"ID": "A"}, column="Qty", value="15")
+            self.assertEqual((edited["state"], edited["value"]), ("updated", "15"))
+            saved = facade.tool("save_record", tab_id=tab_id, record_ref=record_ref)
+            self.assertEqual((saved["state"], saved["verification"], saved["verified_edits"]),
+                             ("saved", "persisted_edits_observed", 1))
+
+            blocked_tab = facade.tool("open_site", url=url + "&FixtureMultiSelection=1")["tab_id"]
+            args["tab_id"] = blocked_tab
+            blocked_ref, blocked_grid = lines()
+            with self.assertRaises(OperationError) as multiple:
+                facade.tool("press_control", **args, label="Delete row", role="button", record_ref=blocked_ref,
+                            row_target={"grid_ref": blocked_grid, "key": {"ID": "B"}})
+            self.assertEqual(multiple.exception.details["reason"], "other_rows_selected")
+            self.assertEqual(len(facade.tool("read_grid", tab_id=blocked_tab, grid_ref=blocked_grid, limit=3)["rows"]), 2)
+
+            args["tab_id"] = tab_id
+            record_ref, grid_ref = lines()
+            facade.tool("invoke_action", **args, scope="grid", container="Lines", command="insert", record_ref=record_ref)
+            added = facade.tool("read_grid", tab_id=tab_id, grid_ref=grid_ref, limit=4)
+            self.assertEqual([row["values"]["ID"] for row in added["rows"]], ["A", "B", "NEW"])
+            with self.assertRaises(OperationError) as untargeted:
+                facade.tool("invoke_action", **args, scope="grid", container="Lines", command="delete", record_ref=record_ref)
+            self.assertEqual(untargeted.exception.details["code"], "grid_row_target_required")
+            removed = facade.tool("invoke_action", **args, scope="grid", command="delete", record_ref=record_ref,
+                                  row_target={"grid_ref": grid_ref, "key": {"ID": "B"}})
+            self.assertEqual(removed["row_removal"], "absent_in_current_grid")
+            facade.tool("save_record", tab_id=tab_id, record_ref=record_ref)
+            facade.tool("open_screen", **args, refresh=True, record_ref=record_ref)
+            record_ref, grid_ref = lines()
+            remaining = facade.tool("read_grid", tab_id=tab_id, grid_ref=grid_ref, limit=4)
+            self.assertEqual([row["values"] for row in remaining["rows"]], [{"ID": "A", "Qty": "15"}, {"ID": "NEW", "Qty": "0"}])
+
+            facade.tool("invoke_action", **args, scope="form", command="ShowResult", record_ref=record_ref)
+            closed = facade.tool("invoke_action", **args, scope="dialog", command="Close", record_ref=record_ref)
+            self.assertEqual((closed["state"], closed["dialog"], closed["dispatch"]["site_requests_started"]),
+                             ("observed_transition", None, 0))
+
+            facade.tool("invoke_action", **args, scope="form", command="AttemptNavigation", record_ref=record_ref)
+            blocked = facade.tool("inspect_screen", tab_id=tab_id)
+            self.assertEqual((blocked["dialog_kind"], blocked["recovery_record_ref"]), ("native", record_ref))
+            recovered = facade.tool("open_screen", **args, refresh=True, discard_changes=True, record_ref=record_ref)
+            self.assertEqual((recovered["recovered_prompt"], recovered["record_ref"]), ("beforeunload", record_ref))
+
+            delete = facade.tool("invoke_action", **args, scope="form", command="Delete", record_ref=record_ref)
+            self.assertEqual(delete["dialog"], "Confirm Action")
+            facade.tool("invoke_action", **args, scope="dialog", command="Confirm", record_ref=record_ref)
+            facade.tool("open_screen", **args, refresh=True)
+            listing = facade.tool("inspect_screen", tab_id=tab_id)
+            documents = facade.tool("read_grid", tab_id=tab_id, grid_ref={**listing["ref"], "name": "Documents"}, limit=3)
+            self.assertEqual([row["values"]["Ref"] for row in documents["rows"]], ["OTHER"])
+            self.assertFalse(documents["more_rows"])
+
+            for editor, value, displayed in (("duration", "2h 5m", "2h 05m"), ("date", "12/16/2026", "12/16/2026")):
+                with self.subTest(editor=editor):
+                    editor_tab = facade.tool("open_site", url=url + "&FixtureEditor=" + editor)["tab_id"]
+                    args["tab_id"] = editor_tab
+                    record_ref, grid_ref = lines()
+                    edited = facade.tool("set_grid_cell", tab_id=editor_tab, grid_ref=grid_ref, key={"ID": "A"},
+                                         column="Qty", value=value)
+                    self.assertEqual((edited["state"], edited["value"]), ("updated", displayed))
+                    saved = facade.tool("save_record", tab_id=editor_tab, record_ref=record_ref)
+                    self.assertEqual((saved["state"], saved["verification"]), ("saved", "persisted_edits_observed"))
+
+    @unittest.skipUnless(os.environ.get("ACUMATICA_TEST_CHROME"), "Set ACUMATICA_TEST_CHROME to run in installed Chrome")
+    def test_real_chrome_rich_text_and_lookup_choices(self):
+        site = ThreadingHTTPServer(("127.0.0.1", 0), FixtureSite)
+        self.addCleanup(site.server_close)
+        Thread(target=site.serve_forever, daemon=True).start()
+        self.addCleanup(site.shutdown)
+        base = f"http://127.0.0.1:{site.server_port}/Demo/"
+        profile = self.directory / "chrome-test"
+        self.settings.update(chrome_data_dirs=[str(profile)], site_base_urls=[base])
+        self.save_settings()
+        self.start_chrome(profile, base + "Main?ScreenId=AA100005&FixtureEditors=1")
+        self.backend()
+        with StdioSession(self.config_path) as facade:
+            tab_id = next(item["tab_id"] for item in facade.tool("list_sites")["sites"] if item["base_url"] == base)
+            snapshot = facade.tool("inspect_screen", tab_id=tab_id)
+            fields = {field["name"]: field for field in snapshot["fields"]}
+            self.assertEqual((fields["Question"]["label"], fields["Question"]["editor_kind"]), ("Question", "rich_text"))
+            self.assertNotIn("format$text", fields)
+            self.assertFalse(fields["Isolated"]["editable"])
+            with self.assertRaises(OperationError) as isolated:
+                facade.tool("set_field", tab_id=tab_id, field_ref={**snapshot["ref"], "name": "Isolated"}, value="Outside")
+            self.assertEqual(isolated.exception.details["code"], "control_unavailable")
+
+            selector = {**snapshot["ref"], "name": "Choice"}
+            lookup = facade.tool("open_lookup", tab_id=tab_id, field_ref=selector)
+            self.assertEqual(lookup["keys"], ["CODE-A", "CODE-B"])
+            self.assertEqual(lookup["choices"][1], {"key": "CODE-B", "caption": "Visible Beta",
+                "key_source": "rendered_key", "values": {"Caption": "Visible Beta", "Description": "Description for Visible Beta"}})
+            picked = facade.tool("select_lookup", tab_id=tab_id, field_ref=selector, key="Visible Beta")
+            self.assertEqual((picked["state"], picked["lookup_choice"]["key"]), ("updated", "CODE-B"))
+
+            question = "<b>Literal text</b>\nSecond line"
+            for name, value in (("Question", question), ("Answer", "")):
+                edited = facade.tool("set_field", tab_id=tab_id, field_ref={**snapshot["ref"], "name": name}, value=value)
+                self.assertEqual(edited["state"], "updated", edited)
+                self.assertEqual([(field["name"], field["value"]) for field in edited["changed_fields"]], [(name, value)])
+            saved = facade.tool("save_record", tab_id=tab_id, record_ref=snapshot["record_ref"])
+            self.assertEqual((saved["state"], saved["verification"], saved["verified_edits"]),
+                             ("saved", "persisted_edits_observed", 3), saved)
 
     @staticmethod
     def more_action_value(facade, tab_id):

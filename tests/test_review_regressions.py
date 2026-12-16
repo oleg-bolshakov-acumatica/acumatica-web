@@ -83,7 +83,7 @@ class ActionTests(unittest.IsolatedAsyncioTestCase):
         result = await self.ui.verify_persisted_edits(self.tab, BASE, saved, self.tab.tracked_edits)
         self.assertEqual(result["state"], "save_value_mismatch")
         self.assertEqual(result["differences"], [
-            {"grid": "Lines", "column": "Amount", "expected": "40", "observed": "29.57"},
+            {"grid": "Lines", "column": "Amount", "key": {"ID": "1"}, "expected": "40", "observed": "29.57"},
         ])
         self.ui.navigate.assert_awaited_once_with(self.tab.id, "AA100000", True, refresh_ref=reference, locked=True)
 
@@ -116,8 +116,61 @@ class ActionTests(unittest.IsolatedAsyncioTestCase):
         result = await self.ui.verify_persisted_edits(self.tab, BASE, saved, self.tab.tracked_edits)
         self.assertEqual((result["state"], result["verified_edits"]), ("save_unconfirmed", 1))
         self.assertEqual(result["unverified_edits"], [
-            {"grid": "Lines", "column": "Label", "reason": "edit_unconfirmed", "observed": "Old"},
+            {"grid": "Lines", "column": "Label", "key": {"ID": "1"}, "reason": "edit_unconfirmed", "observed": "Old"},
         ])
+
+    async def test_save_verifies_in_the_owning_tab_and_reports_an_unaddressable_row(self):
+        reference = {**self.ref, "key": {"Doc.Ref": "A"}}
+        saved = {**self.before, "record_ref": reference, "save_enabled": False}
+        path = [{"name": "Lines", "container": "DetailsTabs"}]
+        self.ui.navigate = AsyncMock(return_value=saved)
+        self.ui.select_tab = AsyncMock(return_value={"state": "selected"})
+        self.ui.snapshot = AsyncMock(return_value=saved)
+        self.ui.read = AsyncMock(return_value={"state": "ready", "matches": 1, "value": "40", "section_path": path})
+        for column, key in (("Amount", {"ID": "1"}), ("Note", {})):
+            self.ui.track_edit(self.tab, reference, ("cell", column), {
+                "grid": {"name": "Lines"}, "column": column, "key": key, "rendered_key": None,
+                "value": "40", "section_path": path,
+            })
+        result = await self.ui.verify_persisted_edits(self.tab, BASE, saved, self.tab.tracked_edits)
+        self.ui.select_tab.assert_awaited_once_with(self.tab.id, "AA100000", "Lines", "DetailsTabs", locked=True,
+                                                  record_ref=reference)
+        self.ui.read.assert_awaited_once()
+        self.assertEqual((result["state"], result["verified_edits"]), ("save_unconfirmed", 1))
+        self.assertEqual(result["unverified_edits"], [{"grid": "Lines", "column": "Note", "section_path": path,
+                                                       "reason": "row_identity_unavailable"}])
+
+    async def test_grid_delete_checks_selection_again_immediately_before_dispatch(self):
+        self.ui.snapshot = AsyncMock(return_value=self.before)
+        action = {"name": "delete", "scope": "grid", "aliases": ["Delete Row"]}
+        verified = {"state": "ready", "row_proof": {"state": "verified", "row_id": "row-a"}}
+        self.ui.read = AsyncMock(side_effect=[
+            {**verified, "point": {"x": 1, "y": 2}, "action": action},
+            {**verified, "point": {"x": 1, "y": 2}, "action": action, "row_proof": {"state": "other_rows_selected"}},
+        ])
+        target = {"grid_ref": {**self.ref, "name": "Lines"}, "key": {"ID": "A"}}
+        with self.assertRaises(OperationError) as error:
+            await self.ui.invoke_action(self.tab.id, "AA100000", "delete", scope="grid", screen_ref=self.ref,
+                                        row_target=target)
+        self.assertEqual(error.exception.details["code"], "grid_row_selection_unverified")
+        self.assertEqual(error.exception.details["reason"], "other_rows_selected")
+        self.tab.click.assert_not_awaited()
+
+    async def test_visible_grid_delete_without_row_proof_never_dispatches(self):
+        self.ui.snapshot = AsyncMock(return_value=self.before)
+        self.ui.read = AsyncMock(return_value={"state": "ready", "point": {"x": 1, "y": 2},
+            "action": {"name": "delete", "scope": "grid", "aliases": ["Delete Row"]}})
+        with self.assertRaises(OperationError) as error:
+            await self.ui.press_control(self.tab.id, "AA100000", "Delete Row", "button", screen_ref=self.ref)
+        self.assertEqual(error.exception.details["code"], "grid_row_target_required")
+        self.tab.click.assert_not_awaited()
+
+    async def test_incomplete_grid_write_reference_reports_argument_paths(self):
+        self.ui.snapshot = AsyncMock(return_value=self.before)
+        with self.assertRaises(OperationError) as error:
+            await Grid(self.ui).observed(self.tab, {"tab_id": self.tab.id, "screen_id": "AA100000", "name": "Lines"},
+                                         for_write=True)
+        self.assertEqual(error.exception.details["missing"], ["grid_ref.base_url", "grid_ref.context"])
 
     async def test_cold_wait_retries_initial_observation_and_reports_a_bounded_failure(self):
         self.tab.observe_network.side_effect = [OperationError("cdp_command_failed", "Chrome context changed."), None]
@@ -278,6 +331,42 @@ class ActionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((result["state"], result["discarded_changes"]), ("ready", True))
         self.assertEqual([call.args[0] for call in self.tab.command.await_args_list],
                          ["Page.reload", "Page.handleJavaScriptDialog"])
+
+    async def test_existing_beforeunload_stays_on_origin_before_guarded_reload(self):
+        reference = {**self.ref, "key": {"Doc.Ref": "A"}}
+        before = {**self.before, "tab_id": self.tab.id, "record_ref": reference, "dirty": True, "busy": False}
+        after = {**before, "dirty": False}
+        self.tab.dialog = "beforeunload"
+        self.tab.last_verified_record = (self.tab.navigation_epoch, reference)
+        self.tab.unconfirmed_action = {"command": "Leave", "click": "unconfirmed", "sent_at": modern.perf_counter(),
+                                       "context": ("AA100000", CONTEXT, reference, self.tab.navigation_epoch)}
+        native = {**before, "state": "unsaved_changes", "dialog": "beforeunload", "record_ref": None,
+                  "recovery_record_ref": reference}
+        self.ui.snapshot = AsyncMock(side_effect=[native, native, before, after])
+        self.ui.read = AsyncMock(return_value=after)
+
+        async def chrome(method, params=None):
+            self.assertEqual((method, params), ("Page.handleJavaScriptDialog", {"accept": False}))
+            self.tab.dialog = None
+            self.tab.notify_lifecycle()
+
+        async def reload(*_args):
+            self.tab.navigation_epoch += 1
+            return True
+
+        self.tab.command = AsyncMock(side_effect=chrome)
+        self.ui.reload_discard = AsyncMock(side_effect=reload)
+        with self.assertRaises(OperationError) as stale:
+            await self.ui.open_screen(self.tab.id, "AA100000", refresh=True, discard_changes=True,
+                                      record_ref={**reference, "key": {"Doc.Ref": "B"}})
+        self.assertEqual(stale.exception.details["code"], "record_context_changed")
+        self.tab.command.assert_not_awaited()
+        result = await self.ui.open_screen(self.tab.id, "AA100000", refresh=True, discard_changes=True,
+                                           record_ref=reference)
+        self.assertTrue(result["discarded_changes"])
+        self.assertEqual(result["previous_outcome"], "unknown")
+        self.tab.command.assert_awaited_once_with("Page.handleJavaScriptDialog", {"accept": False})
+        self.ui.reload_discard.assert_awaited_once()
 
     async def test_only_exact_authorized_dialog_can_be_abandoned(self):
         reference = {**self.ref, "key": {"Doc.Ref": "<NEW>"}}
@@ -697,6 +786,31 @@ class GridTests(unittest.IsolatedAsyncioTestCase):
         result = await grid.set_grid_cell("t", {}, "Qty", "1500", key={"ID": "A"})
         self.assertEqual((result["state"], result["outcome"]), ("grid_edit_unconfirmed", "unknown"))
         self.assertEqual((result["observed_value"], result["row_index"], result["row_id"]), ("1,500.50", 0, "r-new"))
+
+    async def test_dispatched_choice_is_reconciled_without_another_selection(self):
+        tab = SimpleNamespace(lock=asyncio.Lock(), observe_network=AsyncMock(), network=set())
+        before = {"state": "ready", "errors": []}
+        target = {**before, "busy": False, "matches": 1, "column": "Choice", "value": "Old", "editor": "qp-drop-down",
+                  "row_values": {"ID": "A", "Choice": "Old"}, "edit_point": {"x": 1, "y": 2}, "grid_editor_open": True}
+        ui = Modern(None, SimpleNamespace(data={}))
+        ui.tab = lambda _: tab
+        ui.require_write = lambda *args: None
+        ui.read = AsyncMock(return_value=target)
+        grid = Grid(ui)
+        grid.observed = AsyncMock(return_value=(BASE, before, {}))
+        for value in ("New", "Old"):
+            with self.subTest(value=value):
+                after = {**target, "value": value, "row_values": {"ID": "A", "Choice": value},
+                         "edit_point": None, "grid_editor_open": False}
+                ui.choose_option = AsyncMock(side_effect=OperationError("grid_option_unresolved", "Option dispatched.", "unknown"))
+                ui.wait = AsyncMock(return_value=(after, True))
+                result = await grid.set_grid_cell("t", {}, "Choice", "New", key={"ID": "A"})
+                ui.choose_option.assert_awaited_once()
+                if value == "New":
+                    self.assertEqual((result["state"], result["value"]), ("updated", "New"))
+                else:
+                    self.assertEqual((result["state"], result["observed_value"], result["edit_state"]),
+                                     ("grid_edit_unconfirmed", "Old", "cell_unchanged"))
 
     async def test_unsettled_grid_retains_coverage_when_aggregated(self):
         grid = Grid(None)

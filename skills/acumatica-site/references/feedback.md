@@ -8,4 +8,6 @@ Use a short entry with the date, tool and observed state or error code, expected
 
 Search the feedback log for an existing finding first. Append the new observation under the same ID. Record the toolkit version, number of attempts, and `backend_ms` when available. Describe whether the evidence points to the toolkit, site setup, user rights, or an unverified cause.
 
+Include the independently reread result for a disputed write. If a later observation changes the diagnosis, add the correction to the original entry with the evidence that resolved it.
+
 If a delegated operator has read-only workspace access, it returns these findings to the dispatcher. The dispatcher appends them to the shared file before reporting the result.

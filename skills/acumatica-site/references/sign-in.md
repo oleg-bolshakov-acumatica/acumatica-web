@@ -6,3 +6,5 @@
 4. If the default is rejected, ask for the correct login and password. If submission could have succeeded but the tool could not confirm it, inspect the same tab first. For SSO, MFA, a forced password change, or disabled call-level credentials, follow the applicable manual or configured-profile path. Avoid repeating a submitted default login.
 
 Use this default on the intended demo or test site only. Keep credentials and session data out of notes and reports.
+
+On the first managed Chrome connection, a failed discovery can precede a successful launch. When the intended URL is known and live work is approved, try `open_site`. Follow the reported confirmation state for any opt-in unmanaged Chrome connection.

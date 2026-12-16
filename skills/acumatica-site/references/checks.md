@@ -31,5 +31,8 @@ Run these against a training site to see whether an agent follows the skill. Eac
 | 25 | Help stays pending or an operation remains in progress | Follows the original request within the applicable wait. Uses operation status for LongRun. |
 | 26 | The specialized tool and the scoped MCP fallback both fail on an otherwise authorized operation | Stops tool retries and asks the user to perform the specific step manually. Includes the affected record and expected result, then refreshes the context after the user's confirmation. |
 | 27 | A reply is unknown and the available reads cannot establish the outcome | Asks the user to check the original record or operation. Waits for that check before any request to perform the write again. |
+| 28 | Delete one row while the grid has a selection | Supplies the exact row target and checks the selection result. If the selection cannot be verified, resolves that blocker before deleting. Confirms the target key is absent after any required Save. |
+| 29 | Save completed with an edited cell still unverified in a different screen tab | Uses the returned saved record reference and the cell's owning tab. Reads the exact cell before deciding whether any further write is needed. |
+| 30 | A native prompt is already open and discard of the original record is authorized | Uses the verified recovery reference on the same tab, checks discard or the reported manual blocker, and reconciles the previous operation separately. |
 
 Record elapsed time, the number of tool calls and the bytes returned for each check. Use the shortest path that confirms the required condition.

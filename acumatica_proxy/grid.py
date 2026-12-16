@@ -58,7 +58,7 @@ class Grid:
         dialog_ref = before.get("dialog_ref")
         if ref.get("dialog_ref") != dialog_ref or (before.get("dialog") and not dialog_ref):
             raise OperationError("stale_reference", "Inspect the active scope again and use its current grid reference.")
-        guard = self.ui.guard_reference(tab, base, before, ref, for_write=for_write)
+        guard = self.ui.guard_reference(tab, base, before, ref, for_write=for_write, argument="grid_ref")
         if for_write and self.ui.observe_dialog_reply(tab, before):
             raise OperationError("dialog_reply_pending", "Observe the previous dialog command before editing its grid.")
         return base, before, {**guard, "expectedGridDialog": dialog_ref}
@@ -107,13 +107,14 @@ class Grid:
                     raise OperationError("grid_cell_unresolved", "The row has no verifiable rendered identity.")
             can_reconcile = bool(rendered_key and target.get("unique_rendered_key"))
             previous_row = target.get("row_values") or {}
-            if target.get("value") == expected:
+            if target.get("value") == expected and not target.get("grid_editor_open"):
                 return {"tab_id": tab_id, "state": "unchanged", "value": expected,
                         "row_index": target.get("row_index"), "row_id": target.get("row_id")}
             if checkbox and target.get("read_only"):
                 raise OperationError("grid_cell_read_only", "This checkbox is read-only.")
             if not checkbox and not target.get("edit_point") and not target.get("cell_point"):
-                raise OperationError("grid_cell_unavailable", "Inspect the visible cell and its edit permissions.")
+                raise OperationError("grid_cell_unavailable", "Inspect the visible cell and its edit permissions.",
+                                     **({"obstruction": target["obstruction"]} if target.get("obstruction") else {}))
             opened_editor = False
             if not checkbox and not target.get("edit_point"):
                 async with focus_scope(tab, target, read) as target:
@@ -128,6 +129,7 @@ class Grid:
             editor = (target or {}).get("editor")
             if not checkbox and (not target or not target.get("edit_point") or editor not in {
                     "text", "number", "textarea", "qp-number-editor", "qp-mask-editor", "qp-datetime-edit",
+                    "qp-datetime-edit-utc", "qp-time-span",
                     "qp-drop-down", "qp-selector"} or editor_role and editor in {"qp-drop-down", "qp-selector"}):
                 if target and target.get("grid_editor_open"):
                     closed = False
@@ -184,6 +186,7 @@ class Grid:
                 return perf_counter() - observed_since >= 0.18
 
             dispatched = False
+            observation_error = None
             try:
                 if checkbox:
                     await tab.click(point)
@@ -201,15 +204,13 @@ class Grid:
                         return await read(True, text_check=check)
 
                     standard = target.get("standard_grid_editor")
-                    blur = editor in {"textarea", "qp-selector"}
-                    if not await self.ui.guarded_text(
+                    blur = editor in {"textarea", "qp-selector", "qp-time-span", "qp-datetime-edit", "qp-datetime-edit-utc"}
+                    delivered = await self.ui.guarded_text(
                             tab, base, target, expected, active_editor, allow_dialog=True, commit=blur,
                             finish_key=None if blur else "Enter" if standard else "Tab",
-                            modifiers=2 if standard else 0, error_code="grid_focus_unconfirmed"):
-                        return {"tab_id": tab_id, "state": "grid_edit_unconfirmed", "outcome": "unknown",
-                                "editor_left_open": True}
+                            modifiers=2 if standard else 0, error_code="grid_focus_unconfirmed")
                     dispatched = True
-                    if blur and standard:
+                    if delivered and blur and standard:
                         active, _ = await self.ui.wait(active_editor, lambda data: (
                             data["state"] != "ready" or not data.get("grid_editor_open") or
                             (not tab.network and not data.get("busy") and
@@ -228,10 +229,23 @@ class Grid:
                 result, settled = await self.ui.wait(lambda: read(True, reconcile=can_reconcile), observed,
                                                       phase="grid_commit_observation_ms")
             except OperationError as error:
-                if error.details["code"] in {"grid_focus_unconfirmed", "grid_option_unresolved"}:
+                if error.details["code"] == "grid_focus_unconfirmed":
                     raise
-                result, settled = None, False
+                if error.details["code"] != "grid_option_unresolved":
+                    result, settled = None, False
+                elif error.details["outcome"] != "unknown":
+                    raise
+                else:
+                    dispatched = True
+                    observation_error = error.details["code"]
+                    try:
+                        result, settled = await self.ui.wait(lambda: read(True, reconcile=can_reconcile), observed,
+                                                              seconds=1.2, phase="grid_commit_observation_ms")
+                    except OperationError:
+                        result, settled = None, False
             output = {"tab_id": tab_id, "state": "grid_edit_unconfirmed", "outcome": "unknown"}
+            if observation_error:
+                output["observation_error"] = observation_error
             if result and result.get("grid_editor_open"):
                 output["editor_left_open"] = True
             exact = (result and result.get("state") == "ready" and result.get("matches") == 1
@@ -240,10 +254,16 @@ class Grid:
                 # The row is still resolved: report the observed cell and its renewed row reference, because
                 # row_id carries a value hash and changes with every committed cell.
                 output["observed_value"] = field_value(result)
+                if result.get("grid_editor_open") and matches_cell(result.get("editor_value"), expected, editor):
+                    output["edit_state"] = "input_in_editor"
+                elif settled and not result.get("grid_editor_open") and not committed(result):
+                    output["edit_state"] = ("cell_unchanged" if field_value(result) == previous_row.get(column)
+                                            else "different_cell_value")
                 output.update({name: result[name] for name in ("row_index", "row_id") if result.get(name) is not None})
             if result and result.get("errors") and result["errors"] != before["errors"]:
                 return {"tab_id": tab_id, "state": "validation_failed", "errors": result["errors"],
                         "column": column, **{name: result[name] for name in ("row_index", "row_id") if name in result},
+                        **{name: result[name] for name in ("validation_coverage", "validation_truncated") if name in result},
                         **({"editor_left_open": True} if output.get("editor_left_open") else {})}
             updated = exact and settled and committed(result)
             if exact and (updated or dispatched) and not before.get("dialog"):
@@ -252,7 +272,8 @@ class Grid:
                 handle = json_bytes(key) if key else rendered_key or row_id
                 self.ui.track_edit(tab, before.get("record_ref"), ("cell", identity(grid_ref), handle, column),
                                    {"grid": grid_ref, "key": key or {}, "rendered_key": rendered_key,
-                                    "column": column, "value": expected, "editor": editor, "pending": not updated})
+                                     "column": column, "value": expected, "editor": editor, "pending": not updated,
+                                     "section_path": result.get("section_path", target.get("section_path", []))})
             if updated:
                 changed = {name: {"previous": previous_row.get(name), "value": value}
                            for name, value in (result.get("row_values") or {}).items()

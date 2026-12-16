@@ -137,6 +137,12 @@ The two-run test exposed wrong-editor input, incomplete record identities, a wri
 
 The post-remediation review prioritizes identity proof after Primary List navigation and live Save verification over lower-impact grid and metadata findings. The follow-up plan records the limits, workarounds, and backend handoff for both clients. [S6 review work plan](../implementation/workspace-0.6.4-s6-review-plan.md)
 
+## Project and Construction E2E feedback in `claude-acwl`
+
+Open. The December 15–16 run adds work on Save persistence in off-tab grids, exact-row deletion and form Delete acceptance, blocked-tab recovery, and missing editor paths. The plan maps the E2E findings to implementation, skill changes, and acceptance checks for both clients. [Run review](../implementation/claude-acwl-projects-construction-e2e-review.md) · [Remediation plan](../implementation/claude-acwl-projects-construction-remediation-plan.md)
+
+Version 0.6.7 was installed in both workspaces and passed the local fixture and delivery checks. The QA replay remains open until the standalone backends are available. [Release evidence](../delivery/workspace-0.6.7.md#verification)
+
 ## Technical review of 0.5.1
 
 Reviewed `5fbe7c9..b58aac8` against the [concept](concept.md) and [project contract](../../AGENTS.md). Both clients use the same Python facade and tool catalog. Chrome and DOM interaction stay in the backend. The old per-screen action table, project key defaults and template-specific dialog reply have been removed. Keep that separation when addressing the findings below.

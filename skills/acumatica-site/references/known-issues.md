@@ -1,5 +1,13 @@
 # Version-specific Web MCP limits
 
+## Save and Delete follow-up
+
+Verify the installed catalog when using the updated Delete contract. A grid can expose its Delete command while the available rows cannot prove its effective selection. Use the exact row target and follow the reported selection or coverage reason. With a visible confirmation, verify the intended record and operation before answering it.
+
+After Save, reload can return the form to its first tab. Use the reported `section_path` where available to verify unconfirmed edits. A draft row without a business key or stable rendered key needs a fresh scoped read for independent confirmation.
+
+## Limits in 0.6.4
+
 These mitigations apply to the released 0.6.4 catalog. Use the actual tool descriptions and results for a newer installation. Retire a mitigation after the replacement path is delivered and verified.
 
 | Finding | Evidence | Recovery |

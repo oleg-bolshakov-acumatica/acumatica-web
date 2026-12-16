@@ -113,6 +113,9 @@ class Tab:
         self.opener_id = None
         self.related_base = None
         self.dialog = None
+        self.dialog_sequence = 0
+        self.last_verified_record = None
+        self.pending_row_delete = None
         self.pending_dialog_reply = None
         self.unconfirmed_action = None
         self.action_navigation = None
@@ -153,7 +156,13 @@ class Tab:
             await self.browser.cdp.call("Page.enable", session=self.session)
         input_method = method.startswith("Input.") or method == "Page.bringToFront"
         async with self.input_lock if input_method else nullcontext():
-            return await self.browser.cdp.call(method, params, session=self.session)
+            try:
+                return await self.browser.cdp.call(method, params, session=self.session)
+            except OperationError as error:
+                enriched = self.browser.prompt_timeout(error)
+                if enriched is error:
+                    raise
+                raise enriched from error
 
     async def click(self, point, *, count=1):
         coordinates = {axis: point[axis] for axis in ("x", "y")}
@@ -309,12 +318,14 @@ class Browser:
                     tab.notify_lifecycle()
                 elif method == "Page.javascriptDialogOpening":
                     tab.dialog = params.get("type", "dialog")
+                    tab.dialog_sequence += 1
                     tab.notify_lifecycle()
                 elif method == "Page.javascriptDialogClosed":
                     tab.dialog = None
                     tab.notify_lifecycle()
                 elif method == "Page.navigatedWithinDocument":
                     tab.record_link = None
+                    tab.last_verified_record = None
                     tab.notify_lifecycle()
                 elif not params.get("frame", {}).get("parentId"):
                     tab.navigation_epoch += 1
@@ -322,6 +333,8 @@ class Browser:
                     tab.active_filters.clear()
                     tab.observed_dirty = None
                     tab.tracked_edits = None
+                    tab.last_verified_record = None
+                    tab.pending_row_delete = None
                     tab.record_link = None
                     tab.draft = None
                     tab.lookup = None
@@ -369,6 +382,8 @@ class Browser:
                 result["action"] = "Allow the debugging connection in Chrome if prompted."
             elif state in ("connect_timeout", "connection_denied", "connection_cancelled"):
                 result["action"] = "When ready to allow the debugging connection in Chrome, call list_sites with retry_chrome=true."
+        elif state in {"debugging_unavailable", "connection_failed"}:
+            result["action"] = "Use open_site with the intended URL when managed Chrome still needs to start."
         return result
 
     async def connect(self, timeout=None, *, retry_confirmation=False):
@@ -451,9 +466,24 @@ class Browser:
         return [info for first, info in self.target_events.values()
                 if first > sequence and info.get("openerId") == tab.target_id]
 
+    def prompt_timeout(self, error):
+        if error.details["code"] == "chrome_timeout":
+            tabs = [tab for tab in self.tabs.values() if tab.dialog]
+            if len(tabs) == 1:
+                return OperationError("chrome_timeout", "Chrome timed out while a native dialog was open. Check its owning tab.",
+                                      error.details["outcome"], blocking_tab_id=tabs[0].id,
+                                      dialog_kind="native", dialog=tabs[0].dialog)
+        return error
+
     async def open_tab(self, url):
         async with self.inventory_lock:
-            created = await self.cdp.call("Target.createTarget", {"url": url})
+            try:
+                created = await self.cdp.call("Target.createTarget", {"url": url})
+            except OperationError as error:
+                enriched = self.prompt_timeout(error)
+                if enriched is error:
+                    raise
+                raise enriched from error
             return self.tab(created["targetId"])
 
 

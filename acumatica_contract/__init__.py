@@ -5,7 +5,7 @@ import re
 
 
 SERVICE = "acumatica-site-mcp"
-VERSION = "0.6.6"
+VERSION = "0.6.7"
 CONTRACT_VERSION = 1
 MAX_MESSAGE = 1024 * 1024
 MAX_CALL_SECONDS = 120
@@ -21,7 +21,7 @@ class OperationError(Exception):
         context = {key: problem[key] for key in ("fallback", "candidates", "dialog", "dialog_detail", "coverage", "coverage_reason",
                     "popup_closed", "editor_closed", "capability", "editor", "application_build", "obstruction",
                     "availability", "missing", "foreground", "metrics", "property", "busy", "processing",
-                    "pending_client_work")
+                    "pending_client_work", "reason", "dialog_kind", "blocking_tab_id", "recovery_record_ref")
                    if key in problem and len(json_bytes(problem[key])) <= 16000}
         return cls(problem["code"], problem["message"], problem.get("outcome", "unknown"), **context)
 
@@ -78,6 +78,8 @@ CONTROL = object_schema({
     "context": object_schema(BUSINESS_CONTEXT, BUSINESS_CONTEXT),
 }, ("tab_id", "screen_id"))
 REFERENCE_DEFAULTS = {"name": "", "view": "", "container": "", "label": "", "role": ""}
+ROW_TARGET = object_schema({"grid_ref": CONTROL, "key": KEY, "row_index": integer(0, 100000), "row_id": TAB_ID},
+                           ("grid_ref",))
 RECORD = object_schema({
     "tab_id": TAB_ID, "base_url": BASE_URL, "screen_id": SCREEN_ID,
     **BUSINESS_CONTEXT, "key": KEY, "draft_id": TAB_ID,
@@ -134,10 +136,10 @@ TOOLS = {
         tool("select_tab", "Select an Acumatica screen tab by exact technical ID or caption, including tabs in overflow. Supply the tab bar container if multiple bars match.",
              {"tab_id": TAB_ID, "screen_id": SCREEN_ID, "tab_name": string(256), "container": string(256)},
              ("tab_id", "screen_id", "tab_name"), read_only=False),
-        tool("invoke_action", "Dispatch a command from the rendered form or grid toolbar, or a button of the open dialog (scope=dialog). Supply the observed record_ref or the shared screen_ref from a screen without a record. Optional expect {field, value} observes a field change on the same record.",
+        tool("invoke_action", "Dispatch a rendered form, grid, or dialog command. Supply record_ref or the shared screen_ref on a recordless screen. Grid Delete requires row_target with the observed grid_ref and either its exact key or the current row_index and row_id. Optional expect {field, value} observes a change on the same record.",
              {"tab_id": TAB_ID, "screen_id": SCREEN_ID, "command": string(256),
               "scope": {**string(6), "enum": ["form", "grid", "dialog"]}, "container": string(256), "record_ref": RECORD,
-              "screen_ref": CONTROL,
+              "screen_ref": CONTROL, "row_target": ROW_TARGET,
               "expect": object_schema({"field": string(256), "value": VALUE}, ("field", "value"))},
              ("tab_id", "screen_id", "command"), read_only=False, destructive=True),
         tool("get_operation_status", "Read visible LongRun and processing status. Pass the last observation_id as after to wait briefly for a change.",
@@ -160,18 +162,18 @@ TOOLS = {
         tool("filter_grid", "Apply a grid filter using its visible UI. For a grid in the active dialog, use quick search (contains without a column) with the current dialog_ref.",
              {"tab_id": TAB_ID, "grid_ref": CONTROL, "filter": GRID_FILTER},
              ("tab_id", "grid_ref", "filter"), read_only=False),
-        tool("open_record", "Open the row matching an exact business key through its visible link.",
+        tool("open_record", "Open a record through the visible link of the row matching the exact business key in the supplied grid_ref.",
              {"tab_id": TAB_ID, "grid_ref": CONTROL, "key": KEY},
              ("tab_id", "grid_ref", "key"), read_only=False),
         tool("new_record", "Open a blank record with the screen's Insert or New action. The result is a compact summary with a shared reference.",
              {"tab_id": TAB_ID}, ("tab_id",), read_only=False),
-        tool("set_field", "Enter a field value on the current form and observe dependent changes. For a visible text editor that the standard path cannot resolve, pass visible_editor=true with its exact label, role textbox, and container.",
+        tool("set_field", "Enter a field value on the current form and observe dependent changes. For a rich-text field pass plain text and its observed field reference. For a visible textbox outside the standard adapter, pass visible_editor=true with its exact label, role textbox, and container.",
              {"tab_id": TAB_ID, "field_ref": CONTROL, "value": VALUE, "visible_editor": {"type": "boolean"}},
              ("tab_id", "field_ref", "value"), read_only=False),
         tool("select_lookup", "Choose a unique exact key in the field's lookup dialog.",
              {"tab_id": TAB_ID, "field_ref": CONTROL, "key": string(1024)},
              ("tab_id", "field_ref", "key"), read_only=False),
-        tool("open_lookup", "Open a field's lookup and return the rendered option keys.",
+        tool("open_lookup", "Open a field's lookup and return rendered choices, including each observed key, caption, and the source of the key.",
              {"tab_id": TAB_ID, "field_ref": CONTROL, **BUDGET}, ("tab_id", "field_ref"), read_only=False),
         tool("save_record", "Save the expected record after checking its current Acumatica context.",
              {"tab_id": TAB_ID, "record_ref": RECORD}, ("tab_id", "record_ref"),
@@ -188,10 +190,10 @@ TOOLS = {
         tool("read_visible", "Fallback read: the rendered text and controls (kind, caption, name, enabled, value) of the active dialog, the screen, or one container. Use it when a specialized tool cannot show what is on the page.",
              {"tab_id": TAB_ID, "scope": {**string(9), "enum": ["screen", "dialog", "container"], "default": "screen"},
               "container": string(256), **BUDGET}, ("tab_id",)),
-        tool("press_control", "Fallback action: click a verified visible control. To dismiss an owned transient popup, use role=popup and its observed ref as the label. Standard record, policy, and read-only guards apply.",
+        tool("press_control", "Fallback action: click a verified visible control. Grid Delete requires the same row_target as invoke_action. To dismiss an owned popup, use role=popup and its observed ref as the label. The same record and policy guards apply.",
              {"tab_id": TAB_ID, "screen_id": SCREEN_ID, "label": string(256),
               "role": {**string(8), "enum": ["button", "link", "tab", "menuitem", "checkbox", "popup"]},
-              "container": string(256), "record_ref": RECORD, "screen_ref": CONTROL,
+              "container": string(256), "record_ref": RECORD, "screen_ref": CONTROL, "row_target": ROW_TARGET,
               "expect": object_schema({"field": string(256), "value": VALUE}, ("field", "value"))},
              ("tab_id", "screen_id", "label"), read_only=False, destructive=True),
         tool("set_tab_mode", "Restrict a tab to read-only. Every operation that edits, saves, or runs a changing command is then refused for that tab. The restriction cannot be lifted through this contract.",
@@ -268,10 +270,14 @@ def validate_arguments(name, args):
             arguments[ref_name] = reference
     if name == "find_screen" and ("screen_id" in arguments) == ("query" in arguments):
         raise OperationError("invalid_arguments", "find_screen needs exactly one of screen_id or query.")
-    if name == "set_grid_cell" and ("key" in arguments) == ("row_index" in arguments):
-        raise OperationError("invalid_arguments", "set_grid_cell needs exactly one of key or row_index.")
-    if name == "set_grid_cell" and ("row_index" in arguments) != ("row_id" in arguments):
-        raise OperationError("invalid_arguments", "Use row_index together with its row_id from read_grid.")
+    row = arguments if name == "set_grid_cell" else arguments.get("row_target")
+    if row is not None:
+        if ("key" in row) == ("row_index" in row):
+            raise OperationError("invalid_arguments", "Supply exactly one of key or row_index for the target row.")
+        if ("row_index" in row) != ("row_id" in row):
+            raise OperationError("invalid_arguments", "Use row_index together with its row_id from read_grid.")
+        if row is not arguments and not (row["grid_ref"].get("name") or row["grid_ref"].get("label")):
+            raise OperationError("invalid_arguments", "row_target.grid_ref needs a name or label.")
     return arguments
 
 

@@ -6,7 +6,8 @@ import re
 NUMBER = re.compile(r"[+-]?[0-9]+(?:\.[0-9]+)?")
 GROUPED_DECIMAL = re.compile(r"[+-]?[0-9]{1,3}(?:,[0-9]{3})+\.[0-9]+")
 GROUPED_INTEGER = re.compile(r"[+-]?[0-9]{1,3}(?:,[0-9]{3})+")
-DATE =re.compile(r"[0-9]{1,4}([./-])[0-9]{1,2}\1[0-9]{1,4}(?: [0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?)?")
+DATE = re.compile(r"[0-9]{1,4}([./-])[0-9]{1,2}\1[0-9]{1,4}(?: [0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?)?")
+DURATION = re.compile(r"([0-9]{1,8})h\s+([0-5]?[0-9])m", re.IGNORECASE)
 
 
 def equivalent(observed, expected, editor):
@@ -20,8 +21,11 @@ def equivalent(observed, expected, editor):
     if editor in {"number", "qp-number-editor"} and NUMBER.fullmatch(expected):
         number = observed.replace(",", "") if GROUPED_DECIMAL.fullmatch(observed) else observed
         return bool(NUMBER.fullmatch(number) and Decimal(number) == Decimal(expected))
-    if editor in {"date_time", "qp-datetime-edit", "date", "datetime-local"}:
+    if editor in {"date_time", "qp-datetime-edit", "qp-datetime-edit-utc", "date", "datetime-local"}:
         if DATE.fullmatch(observed) and DATE.fullmatch(expected):
             return re.sub(r"[0-9]+", lambda match: str(int(match[0])), observed) == re.sub(
                 r"[0-9]+", lambda match: str(int(match[0])), expected)
+    if editor in {"qp-time-span", "duration"}:
+        first, second = DURATION.fullmatch(observed), DURATION.fullmatch(expected)
+        return bool(first and second and tuple(map(int, first.groups())) == tuple(map(int, second.groups())))
     return False

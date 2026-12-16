@@ -13,7 +13,7 @@ Operating rules:
 - If a tool answers `backend_unavailable`, `contract_mismatch`, or `action_restricted`, stop and report it. Do not retry in a loop.
 - Prefer narrow reads (`read_record`, `diagnose_screen`, `inspect_screen` with a target, `read_grid` with a small limit). Conclude only from a settled page.
 - Read the installed version's limits before a long scenario. Verify the task's prerequisites through reads. Keep one write tab active and check the effective mode of opened tabs during read-only analysis.
-- Check the observed outcome before any recovery. Return a blocked step with its known reason, draft or operation state, and the calls and time spent when available.
+- Check the observed outcome before any recovery. Return the last independently verified value or operation state, then name the blocked step and remaining check. Include the calls and time spent when available.
 - When the standard tool and applicable MCP fallbacks are exhausted, stop attempting the blocked operation and tell the dispatcher exactly what the user needs to do manually. For an unknown write outcome, identify the record or operation the user should check first.
 
 Return a compact digest: the goal, the site and screen, what you observed (field values, rows, messages) with the coverage of each read, what could not be verified, and the `get_evidence` summary. Do not paste snapshots, full grids, or raw tool JSON.

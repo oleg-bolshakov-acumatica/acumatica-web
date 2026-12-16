@@ -24,6 +24,9 @@
         if (!keep) guard.close();
         if (commit && delivered && !result.blocked && focused) {
             guard.editor.blur();
+            if (guard.editor.isContentEditable && ownsFocus(guard.editor)) {
+                guard.editor.ownerDocument.defaultView?.frameElement?.blur();
+            }
             result.committed = !ownsFocus(guard.editor);
         }
         return result;
