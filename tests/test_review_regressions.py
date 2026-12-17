@@ -184,6 +184,7 @@ class ActionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_clicked_link_evidence_is_limited_to_read_only_and_the_observed_view(self):
         self.tab.evaluate = AsyncMock(return_value={"state": "ready"})
+        self.tab.evaluate_page = AsyncMock(return_value=None)
         self.tab.record_link = {"base": BASE, "epoch": self.tab.navigation_epoch, "network_epoch": self.tab.network_epoch,
                                 "proof": {"screen": "AA200000", "view": "new-view", "context": CONTEXT,
                                           "route_keys": [], "column": "Source_Ref", "value": "A"}}
@@ -196,6 +197,48 @@ class ActionTests(unittest.IsolatedAsyncioTestCase):
         self.tab.network_epoch += 1
         await ui.read(self.tab, BASE, "snapshot")
         self.assertNotIn('"linked_record":', self.tab.evaluate.await_args.args[0])
+
+    async def test_application_dirty_state_is_read_in_the_main_world_and_filtered(self):
+        self.tab.evaluate = AsyncMock(return_value={"state": "ready"})
+        self.tab.evaluate_page = AsyncMock(return_value={"screens": [
+            {"url": BASE + "Scripts/Screens/AA100000.html", "dirty": True},
+            {"url": BASE + "x", "dirty": "yes"}, "noise", {"dirty": False}], "grids": []})
+        ui = Modern(None, SimpleNamespace(data={}))
+        await ui.read(self.tab, BASE, "screen_state")
+        reader = self.tab.evaluate_page.await_args.args[0]
+        self.assertIn("screenIsDirty", reader)
+        self.assertTrue(reader.endswith('("http://example.test:30257", {"grids":false,"toolbars":false})'))
+        payload = self.tab.evaluate.await_args.args[0]
+        self.assertIn('"app_state":[{"url":"' + BASE + 'Scripts/Screens/AA100000.html","dirty":true}]', payload)
+        self.assertNotIn('"grid_models"', payload)
+        self.tab.evaluate_page.reset_mock()
+        await ui.read(self.tab, BASE, "text_guard_status")
+        self.tab.evaluate_page.assert_not_awaited()
+
+    async def test_grid_row_identities_are_used_only_when_the_grid_did_not_change_during_the_read(self):
+        self.tab.evaluate = AsyncMock(return_value={"state": "ready"})
+        grid = {"url": BASE + "Scripts/Screens/AA100000.html", "id": "grid", "count": 2, "rows": ["a1", "b2"]}
+        moved = {**grid, "rows": ["c3", "d4"]}
+        ui = Modern(None, SimpleNamespace(data={}))
+        self.tab.evaluate_page = AsyncMock(side_effect=[{"screens": [], "grids": [grid]}] * 2)
+        await ui.read(self.tab, BASE, "grid_cell")
+        self.assertEqual(self.tab.evaluate.await_count, 1)
+        self.assertIn('"grid_models":[{"url":', self.tab.evaluate.await_args.args[0])
+        self.assertIn('"rows":["a1","b2"]', self.tab.evaluate.await_args.args[0])
+        self.tab.evaluate.reset_mock()
+        self.tab.evaluate_page = AsyncMock(side_effect=[{"screens": [], "grids": [grid]},
+                                                        {"screens": [], "grids": [moved]},
+                                                        {"screens": [], "grids": [moved]}])
+        await ui.read(self.tab, BASE, "grid_cell")
+        self.assertEqual(self.tab.evaluate.await_count, 2)
+        self.assertIn('"rows":["c3","d4"]', self.tab.evaluate.await_args.args[0])
+        self.tab.evaluate.reset_mock()
+        self.tab.evaluate_page = AsyncMock(side_effect=[{"screens": [], "grids": [grid]},
+                                                        {"screens": [], "grids": [moved]},
+                                                        {"screens": [], "grids": [grid]}])
+        await ui.read(self.tab, BASE, "grid_cell")
+        self.assertEqual(self.tab.evaluate.await_count, 3)
+        self.assertNotIn('"grid_models"', self.tab.evaluate.await_args.args[0])
 
     async def test_observation_failure_preserves_dispatched_click(self):
         self.ui.snapshot = AsyncMock(side_effect=[self.before, OperationError("tab_closed", "The tab closed.")])
@@ -936,6 +979,12 @@ class ValueTests(unittest.TestCase):
         self.assertFalse(equivalent("1.500,00", "1,500", "qp-number-editor"))
         self.assertFalse(equivalent("1,500.00", "1,500", "text"))
 
+    def test_masked_date_editor_placeholders_are_not_digits(self):
+        # Live QA 067 grid date editor after typing 01/01/2020.
+        self.assertTrue(equivalent("_1/_1/2020", "01/01/2020", "qp-datetime-edit"))
+        self.assertFalse(equivalent("1_/__/____", "01/01/2020", "qp-datetime-edit"))
+        self.assertFalse(equivalent("_1/_1/2020", "01/01/2020", "text"))
+
 
 class PersistenceCheckTests(unittest.TestCase):
     def test_verifying_reload_has_the_navigation_budget(self):
@@ -969,3 +1018,72 @@ class BenchmarkTests(unittest.TestCase):
         grids = [args["grid_ref"] for name, args in calls if name == "read_grid"]
         self.assertEqual(grids, [{**ref, "name": "Lines", "view": "", "container": "Main"}] * 3)
         self.assertIn('"returned_rows":{"p50":50,"p95":50}', output.call_args.args[0])
+
+
+class ShortReferenceTests(unittest.TestCase):
+    def test_reads_accept_a_short_control_reference_and_writes_do_not(self):
+        ui = Modern(SimpleNamespace(), SimpleNamespace(data={}))
+        ui.key_fields = lambda data: ["Document.RefNbr"]
+        tab = SimpleNamespace(id="t", draft=None)
+        before = {"screen_id": "AA100000", "context": CONTEXT, "record": {"Document.RefNbr": "X1"},
+                  "dialog_ref": None}
+        short = {"tab_id": "t", "screen_id": "AA100000", "name": "grid"}
+        guard = ui.guard_reference(tab, BASE, before, short)
+        self.assertEqual(guard["screen"], "AA100000")
+        with self.assertRaises(OperationError):
+            ui.guard_reference(tab, BASE, before, {**short, "record_key": {"Document.RefNbr": "X2"}})
+        with self.assertRaises(OperationError) as error:
+            ui.guard_reference(tab, BASE, before, {**short, "base_url": BASE, "context": CONTEXT}, for_write=True)
+        self.assertEqual(error.exception.details["code"], "stale_reference")
+
+
+class OpenByKeyArgumentTests(unittest.IsolatedAsyncioTestCase):
+    async def test_key_is_used_alone_and_names_distinct_existing_fields(self):
+        ui = Modern(SimpleNamespace(), SimpleNamespace(data={}))
+        for arguments in ({"refresh": True}, {"discard_changes": True, "refresh": True,
+                                              "record_ref": {"tab_id": "t"}}):
+            with self.assertRaises(OperationError) as error:
+                await ui.open_screen("t", "AA100000", key={"Document.RefNbr": "X1"}, **arguments)
+            self.assertEqual(error.exception.details["code"], "invalid_arguments")
+        for key in ({"Document.RefNbr": "X1", "Other.RefNbr": "X2"}, {"Document.RefNbr": "<NEW>"}):
+            with self.assertRaises(OperationError) as error:
+                await ui.open_screen("t", "AA100000", key=key)
+            self.assertEqual(error.exception.details["code"], "invalid_arguments")
+
+    def test_requested_key_is_a_part_of_the_observed_key(self):
+        observed = {"Document.Module": "PM", "Document.RefNbr": "PM0001"}
+        self.assertTrue(Modern.key_matches(observed, {"RefNbr": "PM0001"}))
+        self.assertTrue(Modern.key_matches(observed, {"Document.RefNbr": "PM0001", "Module": "PM"}))
+        self.assertFalse(Modern.key_matches(observed, {"RefNbr": "PM0002"}))
+        self.assertFalse(Modern.key_matches(observed, {"Other.RefNbr": "PM0001"}))
+        self.assertFalse(Modern.key_matches({}, {"RefNbr": "PM0001"}))
+
+    async def test_recordless_discard_needs_exactly_one_reference(self):
+        ui = Modern(SimpleNamespace(), SimpleNamespace(data={}))
+        with self.assertRaises(OperationError):
+            await ui.open_screen("t", "AA100000", refresh=True, discard_changes=True)
+        with self.assertRaises(OperationError):
+            await ui.open_screen("t", "AA100000", refresh=True, discard_changes=True, record_ref={"tab_id": "t"},
+                                 screen_ref={"tab_id": "t", "screen_id": "AA100000"})
+        with self.assertRaises(OperationError):
+            await ui.open_screen("t", "AA100000", screen_ref={"tab_id": "t", "screen_id": "AA100000"})
+
+
+class ActionDestinationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_operation_status_names_the_record_a_command_left(self):
+        ui = Modern(SimpleNamespace(), SimpleNamespace(data={}))
+        context = {"tenant": "T", "company": "C", "branch": "B"}
+        origin = {"Document.RefNbr": "PM0001"}
+        tab = SimpleNamespace(id="t", network={}, action_navigation={
+            "epoch": 1, "screen": "AA100000", "started": __import__("time").perf_counter(), "context": context,
+            "key": origin})
+        current = {"state": "ready", "screen_id": "AA100000", "context": context, "busy": False,
+                   "record": {"Document.RefNbr": "PM0002"}, "key_fields": ["Document.RefNbr"],
+                   "ref": {"tab_id": "t"}, "record_ref": {"tab_id": "t", "key": {"Document.RefNbr": "PM0002"}}}
+        ui.snapshot = AsyncMock(return_value=current)
+        ui.read = AsyncMock(return_value=current)
+        found = await ui.action_destination(tab, "http://site/")
+        self.assertEqual(found["destination"]["record_ref"]["key"], {"Document.RefNbr": "PM0002"})
+        self.assertEqual(found["origin_key"], origin)
+        ui.snapshot = ui.read = AsyncMock(return_value={**current, "record": origin})
+        self.assertEqual(await ui.action_destination(tab, "http://site/"), {})

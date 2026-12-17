@@ -17,7 +17,12 @@ async def focus_scope(tab, target, observe):
             if target.get("foreground") is False:
                 await tab.command("Page.bringToFront")
                 target = await observe()
-                if target.get("foreground") is False:
+                if target.get("foreground") is False and getattr(tab, "focus_emulated", False):
+                    # With focus emulated, focus that left the page (Tab past its last control) leaves the page
+                    # with no focused frame, and emulation does not restore it. The window's own focus() does.
+                    await tab.evaluate_page("window.focus()")
+                    target = await observe()
+                elif target.get("foreground") is False:
                     try:
                         await tab.command("Emulation.setFocusEmulationEnabled", {"enabled": True})
                     except OperationError:
@@ -43,9 +48,14 @@ async def enter_text(tab, target, value, observe, receipt, *, check_ready, error
             current = await observe() if attempt else target
             check_ready(current)
             point, editor_ref = current.get("point"), current.get("editor_ref")
-            if not point or not editor_ref or current.get("identity") != identity or current.get("foreground") is False:
+            if not editor_ref or current.get("identity") != identity or current.get("foreground") is False:
                 break
-            await tab.click(point)
+            # An editor that already owns focus needs no click. Some composed editors cover their input with a
+            # wrapper whose mousedown opens a selector instead.
+            if not current.get("focused"):
+                if not point:
+                    break
+                await tab.click(point)
             check = {"editor_ref": editor_ref}
             current = await observe(check)
             check_ready(current)

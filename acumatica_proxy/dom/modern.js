@@ -208,7 +208,8 @@
         const component = host.matches(editorComponents) ? host : host.querySelector(editorComponents);
         const kind = component ? editorKinds[component.localName] : null;
         if (kind && kind !== "text") return kind;
-        if (lookup) return "lookup";
+        // A disabled selector hides its lookup button but keeps its selector control.
+        if (lookup || host.querySelector(".main-field.qp-selector-control")) return "lookup";
         if (choicePicker(host)) return "choice";
         if (kind) return kind;
         if (editor?.matches('select, input[type="radio"], [role=combobox]')) return "choice";
@@ -319,14 +320,40 @@
                 selectedKey: fields.find(field => field.editor === editor)?.selectedKey};
         }).filter(item => identityMatch(item.identity, ref));
 
+    // Modern UI uses the full bar for visible commands in toolbar-only mode and positions it off-screen to measure overflow.
+    const toolbarMeasurement = el => {
+        const fullBar = el.closest('ul[id$="_full_bar"]');
+        return fullBar?.style.position === "absolute" && !onScreen(fullBar);
+    };
     const actions = (where) => all(where, '[data-cmd], [data-action], qp-tool-bar [role="command"], .top-bar-cont button, [role="toolbar"] button')
+        .filter(el => !toolbarMeasurement(el))
         .map(el => ({el, name: command(el), label: label(el), enabled: !disabled(el),
             scope: el.closest(gridSelector) ? "grid" : el.closest(dialogs) ? "dialog" :
                 el.closest(".top-bar-cont, [data-form-toolbar], [role=toolbar], qp-tool-bar") ? "form" : "other"}));
     const buttons = actions(scope);
+    // Commands a visible toolbar offers only in its menu, from the toolbar view model (main world). invoke_action
+    // opens the menu to reach them; `menu` names their menu category.
+    const menuActions = () => (Array.isArray(options.toolbar_menus) ? options.toolbar_menus : []).flatMap(bar => {
+        const page = docs.find(item => item.URL === bar.url);
+        const el = page?.getElementById(bar.id);
+        if (!el || !visible(el) || !scope.contains(el) || !Array.isArray(bar.menu)) return [];
+        const rendered = new Set(buttons.filter(item => item.el.closest(".qp-tool-bar") === el)
+            .flatMap(item => [item.name, item.label]).filter(Boolean).map(value => value.toLowerCase()));
+        const owner = actionGrid(el);
+        return bar.menu.filter(entry => !rendered.has(entry.name.toLowerCase())).map(entry => ({
+            el, name: entry.name, label: entry.label, enabled: entry.enabled, scope: owner ? "grid" : "form",
+            menu: entry.category || "More"}));
+    });
     const saveButtons = !modal ? buttons.filter(item => item.scope === "form" && eq(item.name, "Save")) : [];
     const dirtyMarkers = all(doc, '[data-dirty="true"], [data-is-dirty="true"], .has-unsaved-changes');
     const cleanMarkers = all(doc, '[data-dirty="false"], [data-is-dirty="false"]');
+    // The screen application's unsaved-changes flag, read in the page's main world (`screenIsDirty()`).
+    const appStates = (Array.isArray(options.app_state) ? options.app_state : []).filter(item => item.url === doc.URL);
+    const appDirty = appStates.length && appStates.every(item => item.dirty === appStates[0].dirty)
+        ? appStates[0].dirty : null;
+    // An open grid cell editor can hold a value the application has not received yet.
+    const openGridEditor = docs.some(page => all(page, "qp-grid qp-inline-field, [data-grid-editor]").length > 0);
+    const dirtyNow = appDirty === true || dirtyMarkers.length > 0;
     const saveStatus = all(doc, "[data-save-status]").at(-1)?.getAttribute("data-save-status");
     const busy = all(scope, '[aria-busy="true"], qp-loader-indicator, [data-loading="true"]').length > 0 ||
         docs.some(page => all(page, ".wait-cursor").length > 0);
@@ -376,8 +403,10 @@
         for (const item of head) {
             if (item.identity.view !== view) break;
             run.push(item);
-            if (item.lookup) return run.slice(0, -1).every(prior => editorKind(prior.host, prior.editor, prior.lookup) === "choice")
-                ? run.map(keyName) : [];
+            if (item.lookup || editorKind(item.host, item.editor, item.lookup) === "lookup") {
+                return run.slice(0, -1).every(prior => editorKind(prior.host, prior.editor, prior.lookup) === "choice")
+                    ? run.map(keyName) : [];
+            }
         }
         return [];
     };
@@ -425,7 +454,7 @@
                     }
                     if (linkedColumn) addressed.add(linked.value);
                 }
-                if (!busy && !dirtyMarkers.length && !selector.matches(".qp-selector-empty") && addressed.size === 1) {
+                if (!busy && !dirtyNow && !selector.matches(".qp-selector-empty") && addressed.size === 1) {
                     const [value] = addressed;
                     if (value && keyValue.startsWith(value) && /^_*$/.test(keyValue.slice(value.length))) {
                         record[key] = item.selectedKey = value;
@@ -446,7 +475,7 @@
     });
     const addressedRecord = route.some(url => [...url.searchParams.keys()].some(param =>
         keyFields.some(key => eq(key, param) || eq(key.split(".").at(-1), param))));
-    const blankCandidate = blankKeyEditors && !busy && !newRecord && !addressedRecord && !dirtyMarkers.length &&
+    const blankCandidate = blankKeyEditors && !busy && !newRecord && !addressedRecord && !dirtyNow &&
         buttons.some(item => item.scope === "form" && ["first", "last", "next", "previous"].includes(item.name.toLowerCase()));
 
     const describeCover = el => el && {tag: el.localName, id: trim(redact(el.id), 96),
@@ -592,8 +621,9 @@
             truncated: matched.length > limit};
     };
     const header = (grid) => {
+        // A grid footer renders its totals as a second header table (.grid-header.is-footer); it names no column.
         const owned = all(grid, '[role="columnheader"], thead th').filter(el => !el.matches(".row-selector") &&
-            owningGrid(el) === grid);
+            owningGrid(el) === grid && !el.closest(".grid-header.is-footer, tfoot"));
         const actual = owned.filter(el => el.closest(".grid-header") || el.matches('[role="columnheader"]'));
         return (actual.length ? actual : owned).map((el, index) => {
             const caption = trim(el.innerText || el.getAttribute("title"));
@@ -640,7 +670,12 @@
         for (const ch of JSON.stringify(item.values)) hash = (hash * 31 + ch.charCodeAt(0)) | 0;
         return (hash >>> 0).toString(36);
     };
-    const rowRefId = item => renderId(item.row) + "-" + rowValueHash(item);
+    // A row's identity in its grid view model (main world, hashed). It survives edits, saves and reloads of the row.
+    // Without a model the rendered element plus a value hash identifies the row; that id changes with every edit.
+    const rowRefId = item => item.modelId || renderId(item.row) + "-" + rowValueHash(item);
+    const gridModels = Array.isArray(options.grid_models) ? options.grid_models : [];
+    const gridModel = grid => grid?.id ? choose(gridModels.filter(item => item.id === grid.id &&
+        item.url === grid.ownerDocument.URL)) : null;
     const gridViewport = grid => {
         const inner = grid.querySelector(".grid-content-wrap, [data-virtual-scroll]");
         if (!inner || inner.scrollHeight > inner.clientHeight + 2 ||
@@ -661,6 +696,15 @@
             checked === "true" ? true : checked === "false" ? false : null;
         return {control, value};
     };
+    // While a cell editor is open, the cell's text also contains the editor's option list. Read the editor instead.
+    const inlineValue = cell => {
+        const inline = cell.querySelector("qp-inline-field");
+        if (!inline) return null;
+        const choice = inline.querySelector(".drop-down__text[valuetextattr]");
+        if (choice) return trim(choice.getAttribute("valuetextattr"), 384);
+        const input = inline.querySelector('textarea, input:not([type="hidden"])');
+        return input ? trim(input.value, 384) : null;
+    };
     const gridData = (grid) => {
         const cols = header(grid);
         const names = new Set(cols.map(col => col.name));
@@ -679,7 +723,7 @@
                     }
                     const check = gridCheckbox(el);
                     columns?.set(name, {el, check});
-                    values[name] = check ? check.value : trim(el.innerText, 384);
+                    values[name] = check ? check.value : inlineValue(el) ?? trim(el.innerText, 384);
                 }
             });
             const ordinal = row.getAttribute("data-index") ?? row.getAttribute("aria-rowindex");
@@ -687,6 +731,14 @@
             return {row, values, columns, index: /^\d+$/.test(ordinal ?? "") ? Number(ordinal) : null, summary,
                 rendered_key: trim(row.getAttribute("data-row-key"), 384) || null};
         });
+        // Rendered data rows carry their index in the view model's rows. Use the model identities only when every
+        // rendered data row maps to a distinct one.
+        const model = gridModel(grid);
+        if (model) {
+            const data = rows.filter(item => !item.summary);
+            const ids = data.map(item => item.index !== null && item.index < model.count ? model.rows[item.index] : null);
+            if (ids.every(Boolean) && new Set(ids).size === ids.length) data.forEach((item, i) => { item.modelId = ids[i]; });
+        }
         const total = grid.getAttribute("data-total-rows") || grid.getAttribute("aria-rowcount") ||
             grid.querySelector('[aria-rowcount]')?.getAttribute("aria-rowcount");
         const counter = choose(all(grid, ".grid-pager .records-counter").filter(el => el.closest(gridSelector) === grid));
@@ -707,7 +759,7 @@
         const records = rows.filter(item => !item.summary);
         const matches = records.filter((item, position) => key
             ? Object.entries(key).every(([name, value]) => item.values[name] === value)
-            : (item.index ?? position) === index && rowRefId(item) === id);
+            : item.modelId ? item.modelId === id : (item.index ?? position) === index && rowRefId(item) === id);
         const complete = !moreRendered && (total === renderedCount ||
             (!renderedCount && Boolean(all(grid, "qp-empty-message, [data-empty-grid]").length)));
         if (!complete) return {state: "selection_coverage_incomplete", matches: matches.length};
@@ -805,7 +857,8 @@
         ...(errors.length || warnings.length ? {validation_coverage: "rendered_scope"} : {}),
         ...(validationTruncated ? {validation_truncated: true} : {}),
         ...(warnings.length ? {warnings} : {}),
-        dirty: dirtyMarkers.length > 0 || pending ? true : cleanMarkers.length > 0 ? false : null,
+        dirty: dirtyNow || pending ? true : openGridEditor ? null :
+            appDirty === false || cleanMarkers.length > 0 ? false : null,
         save_status: saveStatus || null, save_enabled: saveButtons.some(item => item.enabled),
         ...(options.want === "snapshot" ? {grid_state: gridState()} : {})};
     if (options.want === "screen_state") return common;
@@ -831,9 +884,9 @@
                     required: Boolean(editor?.required || editor?.getAttribute("aria-required") === "true")})),
             grids: items("grids", gridOwners, 24).map(el => ({...gridIdentity(el), section_owner: sectionOwner(el),
                 section_caption: sectionCaption(el)})),
-            actions: items("actions", buttons.filter(item => item.name || item.label), 60)
-                .map(({el, name, label: caption, enabled, scope: sectionName}) => ({name, label: caption, enabled,
-                    scope: sectionName, ...(kind ? {container: trim(actionOwner(el) || modal?.id),
+            actions: items("actions", [...buttons.filter(item => item.name || item.label), ...menuActions()], 60)
+                .map(({el, name, label: caption, enabled, scope: sectionName, menu}) => ({name, label: caption, enabled,
+                    scope: sectionName, ...(menu ? {menu} : {}), ...(kind ? {container: trim(actionOwner(el) || modal?.id),
                         container_aliases: actionContainers(el),
                         ...(actionGrid(el) ? {grid: gridIdentity(actionGrid(el)).name} : {})} : {})})),
             truncated: fields.length > 100 || gridOwners.length > 24 || buttons.length > 60,
@@ -938,7 +991,7 @@
             (el, _, entries) => !entries.some(other => other !== el && other.contains(el)));
         const controls = fallback ? all(scope, roleSelectors[options.role] || everyRole) :
             inDialog ? dialogButtons : buttons.filter(item => item.scope === options.scope).map(item => item.el);
-        const pool = controls.filter(el => !el.closest(toolbarPopup) && inTarget(el));
+        const pool = controls.filter(el => !el.closest(toolbarPopup) && !toolbarMeasurement(el) && inTarget(el));
         const eligible = exactCommands(pool.filter(el => !disabled(el)));
         // A unique scoped command can be scrolled into view. Verify the hit after scrolling.
         const direct = fallback || eligible.length === 1 ? eligible : eligible.filter(el => point(el, false));
@@ -997,7 +1050,8 @@
         const caption = el => (el.matches(editorSelector) ? label(el.closest("qp-field, [data-field]")) : "") ||
             (el.closest(".filter-dialog .sorts-and-filters .editors .drop-down__editor") ? "Filter condition" : "") ||
             label(el) || el.innerText;
-        const ordinary = outer.flatMap(area => all(area, selector)).filter(el => !el.closest(toolbarPopup));
+        const ordinary = outer.flatMap(area => all(area, selector))
+            .filter(el => !el.closest(toolbarPopup) && !toolbarMeasurement(el));
         const controls = [...menuOwners.keys(), ...ordinary].filter((el, _, items) => !items.some(
             other => other !== el && other.contains(el) && other.matches("button, qp-button, a[href], [role=button]")))
             .filter(el => safe(el) && trim(caption(el) || el.getAttribute("data-cmd") || el.id || el.name));
@@ -1009,7 +1063,7 @@
             const walker = doc.createTreeWalker(area.body || area, 4);
             for (let node = walker.nextNode(); node && length < 2200; node = walker.nextNode()) {
                 if (!node.textContent.trim() || !visible(node.parentElement) || !safe(node.parentElement) ||
-                    node.parentElement.closest("script, style, template")) continue;
+                    node.parentElement.closest("script, style, template") || toolbarMeasurement(node.parentElement)) continue;
                 const part = redact(node.textContent).trim();
                 parts.push(part);
                 length += part.length + 1;
@@ -1156,7 +1210,7 @@
                 const hash = rowValueHash(observed);
                 const item = {values, index: index ?? (result.virtual ? null : position), rendered_key,
                     ...(observed.summary ? {row_kind: "summary"} : {}),
-                    row_id: renderId(observed.row) + "-" + hash};
+                    row_id: rowRefId(observed)};
                 size += JSON.stringify(item).length;
                 if (size > 35000) {
                     responseLimited = true;
@@ -1166,8 +1220,19 @@
                 if (!observed.summary) dataRows++;
                 windowSignature.push([item.index, rendered_key, hash]);
             }
+            // Column totals from the grid footer, aligned with the header cells by position.
+            const headerCells = cols[0]?.el.parentElement ? Array.from(cols[0].el.parentElement.children) : [];
+            const totals = {};
+            for (const footer of all(grid, ".grid-header.is-footer tr").filter(row => owningGrid(row) === grid)) {
+                if (footer.children.length !== headerCells.length) continue;
+                for (const col of cols.slice(0, 40)) {
+                    const text = trim(footer.children[headerCells.indexOf(col.el)]?.innerText, 384);
+                    if (text && (!options.columns?.length || options.columns.includes(col.name))) totals[col.name] = text;
+                }
+            }
             const rect = scroller?.getBoundingClientRect();
             return {...result, rows: output, rendered_count: renderedCount, window_signature: windowSignature,
+                ...(Object.keys(totals).length ? {totals} : {}),
                 response_limited: responseLimited,
                 remaining_rendered: moreRendered || rows.length > output.length,
                 scroll: scroller && rect?.height ? {ref: renderId(scroller), start: scroller.scrollTop,
@@ -1175,6 +1240,7 @@
         }
         const rowsWithKey = rows.filter((item, position) => !item.summary && (options.reconcileRow && options.rowRenderedKey
             ? item.rendered_key === options.rowRenderedKey
+            : options.rowId && rows.some(entry => entry.modelId) ? item.modelId === options.rowId
             : options.rowIndex !== undefined && options.rowIndex !== null
             ? (item.index ?? position) === options.rowIndex && (options.rowRenderId ?
                 options.rowRenderId === renderId(item.row) && options.rowRenderedKey === item.rendered_key :
@@ -1191,10 +1257,22 @@
                 section_path: sectionPath(grid),
                 value: entry ? match.values[col.name] : null, row_values: match?.values ?? null,
                 row_render_id: row ? renderId(row) : null, row_id: match ? rowRefId(match) : null,
+                row_identity: match?.modelId ? "model" : "rendered",
                 rendered_key: match?.rendered_key ?? null,
                 row_index: match ? (match.index ?? rows.indexOf(match)) : null};
             if (match?.rendered_key) {
                 answer.unique_rendered_key = rows.filter(item => item.rendered_key === match.rendered_key).length === 1;
+            }
+            // The grid's open inline editor, wherever it is. Ending an edit depends on its kind: a multi-line
+            // editor keeps Enter and Ctrl+Enter for itself.
+            const activeInline = choose(all(grid, "qp-inline-field").filter(el => owningGrid(el) === grid));
+            if (activeInline) {
+                const activeCell = activeInline.closest('td, [role="gridcell"]');
+                const position = activeCell ? [...activeCell.parentElement.children].filter(child =>
+                    child.matches('td:not(.row-selector), [role="gridcell"]:not(.row-selector)')).indexOf(activeCell) : -1;
+                answer.active_editor = {column: trim(activeCell?.getAttribute("data-column") || cols[position]?.name) || null,
+                    multiline: Boolean(activeInline.querySelector('textarea, [contenteditable="true"]')),
+                    focused: ownsFocus(activeInline, true) && textInput.foreground()};
             }
             const readOnly = disabled(cell) || cell?.classList.contains("read-only");
             const link = cell?.querySelector('a[href], [role="link"], [data-record-link]');

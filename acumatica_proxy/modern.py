@@ -14,6 +14,11 @@ from .values import equivalent
 
 
 SCRIPT = (DOM / "modern.js").read_text(encoding="utf-8")
+PAGE_STATE = (DOM / "page_state.js").read_text(encoding="utf-8")
+# Reads that do not compute the common screen state and need no application state.
+APP_STATE_SKIP = {"text_guard_status"}
+# Reads that report or match grid rows. They receive the grid view models' row identities.
+GRID_MODEL_READS = {"grid_read", "grid_cell", "grid_row_target", "command"}
 CONTEXT = ("tenant", "company", "branch")
 IDENTITY = ("name", "view", "container", "label", "role")
 TRANSIENT = {"cdp_command_failed", "page_evaluation_failed", "chrome_timeout"}
@@ -78,6 +83,12 @@ def field_value(field):
     return field["value"] if field.get("selected_key") is None else field["selected_key"]
 
 
+def same_screen_ref(given, verified):
+    """Compare a caller's shared screen reference with the verified one on the identity that matters."""
+    names = ("tab_id", "base_url", "screen_id", "context")
+    return bool(given and verified) and all(given.get(name) == verified.get(name) for name in names)
+
+
 def edit_context(reference):
     if not reference:
         return None
@@ -107,7 +118,7 @@ COMPACT = ("state", "screen_id", "context", "record", "record_ref", "ref", "form
            "dirty", "save_status", "save_enabled", "errors", "warnings", "dialog", "dialog_id", "dialog_detail",
            "draft_reused", "discarded_changes", "validation_coverage", "validation_truncated")
 COMPACT += ("abandoned_dialog_ref", "pending_reply_abandoned", "previous_outcome", "dialog_kind", "recovery_record_ref",
-            "recovered_prompt")
+            "recovered_prompt", "recovery_screen_ref", "requested_screen_id", "requested_key")
 
 
 def compact(screen):
@@ -166,12 +177,19 @@ class Modern:
         previous = getattr(tab, "last_verified_record", None)
         return previous[1] if previous and previous[0] == tab.navigation_epoch else None
 
+    @staticmethod
+    def recovery_screen(tab):
+        previous = getattr(tab, "last_verified_screen", None)
+        return previous[1] if previous and previous[0] == tab.navigation_epoch else None
+
     async def read(self, tab, base, want, **options):
         if tab.dialog:
             origin = self.recovery_record(tab)
+            screen = None if origin else self.recovery_screen(tab)
             return {"state": "unsaved_changes" if tab.dialog == "beforeunload" else "manual_dialog",
                     "dialog": tab.dialog, "dialog_kind": "native",
-                    **({"screen_id": origin["screen_id"], "recovery_record_ref": origin} if origin else {})}
+                    **({"screen_id": origin["screen_id"], "recovery_record_ref": origin} if origin else {}),
+                    **({"screen_id": screen["screen_id"], "recovery_screen_ref": screen} if screen else {})}
         payload = {"base": base, "want": want, "keys": self.keys, "context": self.context,
                    "new_symbols": self.new_symbols, **options}
         link = getattr(tab, "record_link", None)
@@ -183,12 +201,73 @@ class Modern:
         if payload.pop("track_operation", False):
             from .diagnostics import STATUS
             operation_script = STATUS
-        result = await tab.evaluate(f"({SCRIPT})({json_bytes(payload).decode()}, {CONTEXT_SCRIPT}, {DOM_TEXT_INPUT}, "
-                                    f"{operation_script})",
-                                    origin=origin_for(parse_url(base)))
+        origin = origin_for(parse_url(base))
+
+        async def evaluate():
+            return await tab.evaluate(f"({SCRIPT})({json_bytes(payload).decode()}, {CONTEXT_SCRIPT}, "
+                                      f"{DOM_TEXT_INPUT}, {operation_script})", origin=origin)
+
+        def apply(state):
+            payload.pop("app_state", None)
+            payload.pop("grid_models", None)
+            payload.pop("toolbar_menus", None)
+            if state:
+                payload["app_state"] = state["screens"]
+                if want == "snapshot":
+                    payload["toolbar_menus"] = state["toolbars"]
+                if grid_model:
+                    payload["grid_models"] = state["grids"]
+
+        grid_model = want in GRID_MODEL_READS
+        state = (await self.page_state(tab, origin, grids=grid_model, toolbars=want == "snapshot")
+                 if want not in APP_STATE_SKIP else None)
+        apply(state)
+        result = await evaluate()
+        if grid_model and state and state["grids"]:
+            # Row identities come from a separate main-world read. Accept them only if the grids did not change
+            # while the adapter read the rendered rows; read once more, then fall back to rendered identities.
+            after = await self.page_state(tab, origin, grids=True)
+            if not after or after["grids"] != state["grids"]:
+                apply(after)
+                result = await evaluate()
+                final = await self.page_state(tab, origin, grids=True)
+                if not after or not final or final["grids"] != after["grids"]:
+                    payload.pop("grid_models", None)
+                    result = await evaluate()
         if not isinstance(result, dict):
             raise OperationError("screen_unavailable", "Wait for the Modern UI screen to finish loading.")
         return result
+
+    @staticmethod
+    async def page_state(tab, origin, *, grids=False, toolbars=False):
+        """Read the screen application state in the page's main world: dirty flags, grid row identities and the
+        commands of toolbar menus."""
+        evaluate_page = getattr(tab, "evaluate_page", None)
+        if evaluate_page is None:
+            return None
+        state = await evaluate_page(f"({PAGE_STATE})({json_bytes(origin).decode()}, "
+                                    f"{json_bytes({'grids': grids, 'toolbars': toolbars}).decode()})")
+        if not isinstance(state, dict):
+            return None
+        screens = [item for item in (state.get("screens") or [])[:8] if isinstance(item, dict)
+                   and isinstance(item.get("url"), str) and isinstance(item.get("dirty"), bool)]
+        models = [{"url": item["url"], "id": item["id"], "count": item["count"],
+                   "rows": [row if isinstance(row, str) and len(row) <= 16 else None for row in item["rows"][:400]]}
+                  for item in (state.get("grids") or [])[:40] if isinstance(item, dict)
+                  and isinstance(item.get("url"), str) and isinstance(item.get("id"), str)
+                  and type(item.get("count")) is int and isinstance(item.get("rows"), list)]
+        menus = []
+        for item in (state.get("toolbars") or [])[:80]:
+            if not (isinstance(item, dict) and isinstance(item.get("url"), str) and isinstance(item.get("id"), str)
+                    and isinstance(item.get("menu"), list)):
+                continue
+            entries = [{"name": entry["name"][:128], "label": entry["label"][:160], "enabled": entry["enabled"],
+                        "category": entry["category"][:128] if isinstance(entry.get("category"), str) else None}
+                       for entry in item["menu"][:60] if isinstance(entry, dict) and isinstance(entry.get("name"), str)
+                       and isinstance(entry.get("label"), str) and isinstance(entry.get("enabled"), bool)]
+            if entries:
+                menus.append({"url": item["url"], "id": item["id"][:256], "menu": entries})
+        return {"screens": screens, "grids": models, "toolbars": menus}
 
     async def snapshot(self, tab, base, target=None, *, visible_editor=None, track_operation=False):
         epoch = tab.navigation_epoch
@@ -240,6 +319,7 @@ class Modern:
         result = {**data, **core, "record_ref": record_ref, "ref": shared}
         if settled and not record_settling and epoch == tab.navigation_epoch:
             tab.last_verified_record = (epoch, record_ref) if record_ref else None
+            tab.last_verified_screen = (epoch, shared) if shared else None
         if record_settling:
             result.update(record_settling=True, hint="Wait for the record identity or open a draft.")
         if shared and data.get("blank_form"):
@@ -364,8 +444,10 @@ class Modern:
                 or ("dialog_ref" in ref and ref["dialog_ref"] != before.get("dialog_ref"))
                 or (for_write and (ref.get("base_url") != base or ref.get("context") != context))
                 or ref["screen_id"] != before["screen_id"]
-                or (ref.get("record_key") != current_key and not blank_key)
-                or ref.get("draft_id") != (tab.draft["id"] if tab.draft else None)):
+                # A read may name only the tab, screen and control; a write must name the exact record.
+                or ((for_write or "record_key" in ref) and ref.get("record_key") != current_key and not blank_key)
+                or ((for_write or "draft_id" in ref) and
+                    ref.get("draft_id") != (tab.draft["id"] if tab.draft else None))):
             raise OperationError("stale_reference", "Inspect the current record to obtain an up-to-date reference.")
         return {"screen": before["screen_id"], "expectedKey": self.record_key(before),
                 "expectedContext": before["context"]}
@@ -488,6 +570,34 @@ class Modern:
                 screen.get("screen_id"), screen.get("context"), screen.get("record_ref"), tab.navigation_epoch):
             return action
         return None
+
+    async def action_destination(self, tab, base):
+        """The record the last command left this tab on, when it is not the record the command started from.
+        A long operation (Reverse, a conversion) can end on a new record after the command has returned."""
+        action = getattr(tab, "action_navigation", None)
+        if not action or perf_counter() - action["started"] > 900:
+            return {}
+
+        def settled(data):
+            return (data["state"] in TERMINAL or data.get("dialog") or data["state"] == "ready" and not data.get("busy")
+                    and not data.get("record_settling") and not tab.network)
+
+        # A completed operation can still be loading the record it ends on.
+        try:
+            current, ready = await self.wait(lambda: self.read(tab, base, "screen_state"), settled, seconds=2.5)
+            if ready and current["state"] == "ready" and not current.get("dialog"):
+                current = await self.snapshot(tab, base, {"kind": "fields", "limit": 1})
+        except OperationError:
+            return {}
+        if (not ready or current["state"] != "ready" or current.get("busy") or current.get("record_settling")
+                or current.get("dialog") or not current.get("screen_id")):
+            return {}
+        if (current["screen_id"] == action["screen"] and current.get("context") == action["context"]
+                and self.record_key(current) == action["key"]):
+            return {}
+        return {"destination": {"tab_id": tab.id, "screen_id": current["screen_id"], "state": "ready",
+                                "ref": current.get("ref"), "record_ref": current.get("record_ref")},
+                "origin_key": action["key"]}
 
     async def action_navigation(self, tab, base, screen, *, check_source=False):
         action = getattr(tab, "action_navigation", None)
@@ -1104,36 +1214,64 @@ class Modern:
                        if key in (observed or target)}}
 
     @staticmethod
+    def key_matches(observed, requested):
+        """The observed record key shows every requested part. A part without a view names the key field in any
+        view; the observed key can have more parts, which the screen filled in."""
+        if not observed or not requested:
+            return observed == requested
+        for name, value in requested.items():
+            found = [item for field, item in observed.items() if field == name or "." not in name and
+                     field.rsplit(".", 1)[-1].casefold() == name.casefold()]
+            if len(found) != 1 or found[0] != value:
+                return False
+        return True
+
+    @staticmethod
     def dirty(tab, snapshot):
         return snapshot.get("dirty") is True or (snapshot.get("dirty") is not False and
                                                 tab.observed_dirty == snapshot.get("record_ref") and
                                                 tab.observed_dirty is not None)
 
     async def open_screen(self, tab_id, screen_id, refresh=False, detail="summary", discard_changes=False, record_ref=None,
-                          abandon_dialog_ref=None):
-        if discard_changes and (not refresh or not record_ref):
-            raise OperationError("invalid_arguments", "Discard requires refresh=true and the current record_ref.")
+                          abandon_dialog_ref=None, screen_ref=None, key=None):
+        if key is not None and (refresh or discard_changes or record_ref is not None):
+            raise OperationError("invalid_arguments", "Supply key alone to open a record; refresh it afterwards with "
+                                 "its record_ref.")
+        if key is not None and (len({name.rsplit(".", 1)[-1].casefold() for name in key}) != len(key)
+                                or "<NEW>" in key.values()):
+            raise OperationError("invalid_arguments", "Use the record key names from record_ref.key with existing "
+                                 "values. Use new_record for a new record.")
+        if discard_changes and (not refresh or (record_ref is None) == (screen_ref is None)):
+            raise OperationError("invalid_arguments", "Discard requires refresh=true and the current record_ref, or "
+                                 "the shared screen_ref on a screen without a record.")
         if record_ref is not None and not refresh:
             raise OperationError("invalid_arguments", "Supply record_ref only with refresh.")
+        if screen_ref is not None and not discard_changes:
+            raise OperationError("invalid_arguments", "Supply screen_ref only to discard changes.")
         if abandon_dialog_ref and not discard_changes:
             raise OperationError("invalid_arguments", "Abandoning a dialog requires an explicitly authorized discard.")
         return self.present(await self.navigate(tab_id, screen_id, refresh,
                                                 discard_ref=record_ref if discard_changes else None,
+                                                discard_screen=screen_ref, record_key=key,
                                                 refresh_ref=record_ref, abandon_dialog_ref=abandon_dialog_ref), detail)
 
     async def navigate(self, tab_id, screen_id, refresh, *, discard_ref=None, refresh_ref=None,
-                       abandon_dialog_ref=None, locked=False):
+                       abandon_dialog_ref=None, locked=False, discard_screen=None, record_key=None):
         tab = self.tab(tab_id)
         requested = screen_id.upper()
+        # Changes are discarded either on a verified record or, on a screen without a record, on its shared reference.
+        discarding = discard_ref is not None or discard_screen is not None
         async with nullcontext() if locked else tab.lock:
             base = await self.current_base(tab)
             before = await self.snapshot(tab, base)
             recovered_prompt = False
-            if discard_ref and before["state"] == "unsaved_changes" and tab.dialog == "beforeunload":
+            if discarding and before["state"] == "unsaved_changes" and tab.dialog == "beforeunload":
                 self.require_write(tab_id, tab)
                 self.check_command(tab_id, "cancel", tab=tab)
-                if (requested != discard_ref["screen_id"] or discard_ref != self.recovery_record(tab) or
-                        abandon_dialog_ref is not None):
+                origin = discard_ref or discard_screen
+                verified = (discard_ref == self.recovery_record(tab) if discard_ref is not None else
+                            self.recovery_record(tab) is None and same_screen_ref(discard_screen, self.recovery_screen(tab)))
+                if requested != origin["screen_id"] or not verified or abandon_dialog_ref is not None:
                     raise OperationError("record_context_changed", "Use the verified originating record to recover the native prompt.")
                 # The pending browser navigation may have a different destination. Stay on its origin first.
                 sequence = tab.dialog_sequence
@@ -1156,11 +1294,14 @@ class Modern:
             if abandon_dialog_ref and (not before.get("dialog") or before.get("dialog_ref") != abandon_dialog_ref):
                 raise OperationError("record_context_changed", "Inspect the current dialog before abandoning it.")
             abandoned_work = None
-            if discard_ref is not None:
+            if discarding:
                 self.require_write(tab_id, tab)
                 self.check_command(tab_id, "cancel", tab=tab)
                 if not same_screen or before["record_ref"] != discard_ref:
                     raise OperationError("record_context_changed", "Inspect the record whose changes will be discarded.")
+                if discard_screen is not None:
+                    self.guard_reference(tab, base, before, discard_screen, for_write=True, allow_blank=True,
+                                         argument="screen_ref")
                 abandoned_work = self.pending_client_work(tab, before)
                 remote_work = set(abandoned_work) - {"visible_grid_editors"}
                 if recovered_prompt:
@@ -1171,11 +1312,13 @@ class Modern:
                     raise OperationError("busy", "Verify pending work before discarding the record.",
                                          busy=bool(before.get("busy")), processing=processing,
                                          pending_client_work=abandoned_work)
-            if same_screen and not refresh and before["state"] == "ready" and not before["busy"] and not before.get("record_settling"):
+            if (same_screen and not refresh and before["state"] == "ready" and not before["busy"]
+                    and not before.get("record_settling")
+                    and (record_key is None or self.key_matches(self.record_key(before), record_key))):
                 return before
-            if self.dirty(tab, before) and discard_ref is None:
+            if self.dirty(tab, before) and not discarding:
                 return {**before, "state": "unsaved_changes"}
-            if refresh_ref is not None and discard_ref is None and (
+            if refresh_ref is not None and not discarding and (
                     before.get("busy") or before.get("processing_active", before.get("processing_visible"))
                     or self.pending_client_work(tab, before)):
                 raise OperationError("busy", "Wait for the record to settle before refreshing it.")
@@ -1184,11 +1327,15 @@ class Modern:
             epoch = tab.navigation_epoch
             reloading = same_screen and refresh
             accepted_discard = False
-            expected_key = self.record_key(before) if reloading and not (discard_ref or before.get("new_record") or tab.draft) else None
+            expected_key = self.record_key(before) if reloading and not (discarding or before.get("new_record") or tab.draft) else None
+            if record_key is not None:
+                expected_key = record_key
             await tab.observe_network()
+            # The agent's own navigation ends the scope of the previous command's destination.
+            tab.action_navigation = None
             if reloading:
                 try:
-                    if discard_ref:
+                    if discarding:
                         accepted_discard = await self.reload_discard(tab, epoch)
                     else:
                         await tab.command("Page.reload")
@@ -1196,14 +1343,17 @@ class Modern:
                     if not tab.dialog and error.details["code"] != "chrome_timeout":
                         raise
                 tab.world = None
-            elif not same_screen:
-                link = await self.read(tab, base, "screen_link", destination=requested)
+            elif not same_screen or record_key is not None:
+                # Acumatica routes a record by its key fields in the screen URL (field names without the view).
+                link = {} if record_key is not None else await self.read(tab, base, "screen_link", destination=requested)
+                route = {"ScreenId": requested, **{name.rsplit(".", 1)[-1]: value
+                                                   for name, value in (record_key or {}).items()}}
                 if link.get("point"):
                     await tab.click(link["point"])
                 else:
                     try:
                         outcome = await tab.command("Page.navigate", {"url": urljoin(base, "Main") + "?" +
-                                                                     urlencode({"ScreenId": requested})})
+                                                                     urlencode(route)})
                     except OperationError as error:
                         if not tab.dialog and error.details["code"] != "chrome_timeout":
                             raise
@@ -1214,26 +1364,42 @@ class Modern:
                 if data.get("screen_id") != requested or data["state"] != "ready" or (
                         reloading and tab.navigation_epoch == epoch):
                     return False
-                if discard_ref and data.get("context") != before["context"]:
+                if discarding and data.get("context") != before["context"]:
                     return False
                 if data.get("dialog"):
-                    return not discard_ref
+                    return not discarding
                 return (not data["busy"] and not tab.network and (self.record_ready(data) or data.get("blank_candidate"))
-                        and (not expected_key or (self.record_key(data) == expected_key and
+                        and (not expected_key or (self.key_matches(self.record_key(data), expected_key) and
                                                   data.get("context") == before["context"])))
 
             previous = None
+            elsewhere = None
+
+            def settled_elsewhere(data):
+                """The requested screen settled on another record (Acumatica shows <NEW> or the last record when
+                the routed key does not exist). Require the same record for a while before concluding."""
+                nonlocal elsewhere
+                if (record_key is None or tab.navigation_epoch == epoch or data.get("screen_id") != requested
+                        or data["state"] != "ready" or data.get("busy") or tab.network or data.get("dialog")
+                        or not self.record_ready(data) or self.key_matches(self.record_key(data), record_key)):
+                    elsewhere = None
+                    return False
+                signature = (self.record_key(data), data.get("field_count"))
+                if elsewhere is None or elsewhere[0] != signature:
+                    elsewhere = (signature, perf_counter())
+                    return False
+                return perf_counter() - elsewhere[1] >= 1.0
 
             def stable_arrival(data):
                 nonlocal previous
                 signature = (self.record_key(data), data.get("field_count"), data.get("context")) if arrived(data) else None
                 stable = signature is not None and signature == previous
                 previous = signature
-                return stable
+                return stable or settled_elsewhere(data)
 
             async def observe_arrival():
                 nonlocal accepted_discard
-                if discard_ref and tab.dialog == "beforeunload":
+                if discarding and tab.dialog == "beforeunload":
                     if not accepted_discard and tab.navigation_epoch == epoch:
                         await tab.command("Page.handleJavaScriptDialog", {"accept": True})
                         accepted_discard = True
@@ -1251,7 +1417,7 @@ class Modern:
                 if completed:
                     result = await self.snapshot(tab, base)
             if completed and arrived(result):
-                if discard_ref:
+                if discarding:
                     result = {**result, "discarded_changes": True}
                     if recovered_prompt:
                         result.update(recovered_prompt="beforeunload", previous_outcome="unknown")
@@ -1262,6 +1428,9 @@ class Modern:
                 return result
             if result["state"] in TERMINAL:
                 return result
+            if completed and record_key is not None and result.get("screen_id") == requested:
+                return {**result, "state": "record_not_found", "requested_key": record_key,
+                        "hint": "The screen opened without the requested record. Check the key values."}
             return {**result, "state": "navigation_unconfirmed", "requested_screen_id": requested,
                     **({"requested_key": expected_key} if expected_key else {})}
 
@@ -1308,20 +1477,27 @@ class Modern:
                 return {**await self.adopt_draft(tab, base, before), "draft_reused": True}
             if tab.draft:
                 raise OperationError("draft_context_unconfirmed", "Wait for the current draft to become visible.")
-            command = await self.read(tab, base, "insert", screen=before["screen_id"],
-                                      expectedContext=before["context"], expectedKey=self.record_key(before),
-                                      allowGrid=before["screen_kind"] == "grid")
+            async def insert_control():
+                return await self.read(tab, base, "insert", screen=before["screen_id"],
+                                       expectedContext=before["context"], expectedKey=self.record_key(before),
+                                       allowGrid=before["screen_kind"] == "grid")
+
+            command = await insert_control()
             if command["state"] == "ready" and not command.get("point") and not command.get("candidates") and not before.get("busy"):
                 return {**before, "state": "new_record_unavailable",
                         "hint": "The settled form has no rendered Insert or New action. Check the screen's Help."}
-            point = self.require_point(command, "form Insert")
+            self.require_point(command, "form Insert")
             action = command.get("action") or {"name": "Insert", "scope": "form", "aliases": []}
             self.check_command(tab_id, action["name"], action["scope"], tab=tab, aliases=action["aliases"])
             prior_tabs = {candidate.target_id for candidate, _ in await tab.browser.targets()}
-            try:
-                await tab.click(point)
-            except OperationError:
-                return {"tab_id": tab.id, "state": "new_record_unconfirmed", "outcome": "unknown"}
+            async with focus_scope(tab, command, insert_control) as current:
+                if current.get("action") != command.get("action") or current.get("foreground") is False:
+                    raise OperationError("action_focus_unconfirmed", "Inspect the form's Insert command again.")
+                point = self.require_point(current, "form Insert")
+                try:
+                    await tab.click(point)
+                except OperationError:
+                    return {"tab_id": tab.id, "state": "new_record_unconfirmed", "outcome": "unknown"}
 
             deadline = asyncio.get_running_loop().time() + 8
             def has_draft(data):
@@ -1865,9 +2041,13 @@ class Modern:
                 return unchanged
             await tab.observe_network()
             actual_key = self.record_key(before)
-            target = await self.read(tab, base, "save", screen=record_ref["screen_id"],
-                                     expectedKey=actual_key, requiresDraft=not actual_key,
-                                     expectedContext={name: record_ref[name] for name in CONTEXT})
+
+            async def save_control():
+                return await self.read(tab, base, "save", screen=record_ref["screen_id"],
+                                       expectedKey=actual_key, requiresDraft=not actual_key,
+                                       expectedContext={name: record_ref[name] for name in CONTEXT})
+
+            target = await save_control()
             if target.get("availability") == "disabled" and target.get("errors"):
                 return {"tab_id": tab.id, "state": "validation_failed", "outcome": "not_applied",
                         "record_ref": record_ref, "validation": target["errors"],
@@ -1896,8 +2076,21 @@ class Modern:
                         before["dirty"] is True and data.get("dirty") is False or
                         before["save_enabled"] and data.get("save_enabled") is False and data.get("dirty") is not True)
 
+            async with focus_scope(tab, target, save_control) as current:
+                if current.get("action") != target.get("action") or current.get("foreground") is False:
+                    raise OperationError("action_focus_unconfirmed", "Inspect the form's Save command again.",
+                                         reason="tab_in_background" if current.get("foreground") is False
+                                         else "save_command_changed")
+                point = self.require_point(current, "form Save")
+                clicked = False
+                try:
+                    await tab.click(point)
+                    clicked = True
+                except OperationError:
+                    pass
             try:
-                await tab.click(point)
+                if not clicked:
+                    raise OperationError("save_click_unconfirmed", "The Save click could not be delivered.", "unknown")
                 result, confirmed = await self.wait(lambda: self.read(tab, base, "screen_state"), observed,
                                                     phase="save_completion_ms")
             except OperationError:
@@ -1970,6 +2163,8 @@ class Modern:
             target.update({name: grid[name] for name in ("view", "container") if grid.get(name)})
             if edit["key"]:
                 target["key"] = edit["key"]
+            elif edit.get("row_id"):
+                target["row_id"] = edit["row_id"]
         if edit.get("section_path"):
             target["section_path"] = edit["section_path"]
         return target
@@ -2065,12 +2260,12 @@ class Modern:
             if field and field.get("section_path", []) == path and field_value(field) is not None:
                 return field_value(field), None
             return None, "field_unresolved"
-        if not (edit["key"] or edit["rendered_key"]):
+        if not (edit["key"] or edit["rendered_key"] or edit.get("row_id")):
             return None, "row_identity_unavailable"
 
         async def sample():
             return await self.read(tab, base, "grid_cell", ref=edit["grid"], column=edit["column"],
-                                   key=edit["key"], rowRenderedKey=edit["rendered_key"],
+                                   key=edit["key"], rowRenderedKey=edit["rendered_key"], rowId=edit.get("row_id"),
                                    reconcileRow=True, observe_only=True, **guard)
 
         def settled(cell):

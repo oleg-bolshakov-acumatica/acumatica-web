@@ -105,3 +105,51 @@ class BrowserProfileTests(unittest.IsolatedAsyncioTestCase):
                     connect.assert_awaited_once()
                     self.assertFalse(await browser.connect(retry_confirmation=True))
                     self.assertEqual(connect.await_count, 2)
+
+
+class StaleManagedPortTests(unittest.IsolatedAsyncioTestCase):
+    async def test_refused_managed_port_reports_not_running_until_chrome_writes_a_new_port(self):
+        browser = Browser(Path(".local/test-managed"), managed=True)
+        stale, fresh = "ws://127.0.0.1:50001/devtools/browser/old", "ws://127.0.0.1:50002/devtools/browser/new"
+        with (patch("acumatica_proxy.browser.debug_endpoint", return_value=stale),
+              patch("acumatica_proxy.browser.WebSocket.connect", new_callable=AsyncMock,
+                    side_effect=ConnectionRefusedError()) as connect):
+            self.assertFalse(await browser.connect())
+            self.assertFalse(await browser.connect())
+            self.assertEqual(browser.status()["state"], "not_running")
+            self.assertIn("open_site", browser.status()["action"])
+            connect.assert_awaited_once()
+        with (patch("acumatica_proxy.browser.debug_endpoint", return_value=fresh),
+              patch("acumatica_proxy.browser.WebSocket.connect", new_callable=AsyncMock,
+                    side_effect=ConnectionRefusedError()) as connect):
+            self.assertFalse(await browser.connect())
+            connect.assert_awaited_once()
+
+
+class PageDialogTests(unittest.IsolatedAsyncioTestCase):
+    async def test_page_read_stops_waiting_when_a_native_dialog_opens(self):
+        browser = Browser(Path(".local/test-managed"), managed=True)
+        tab = browser.tab("page")
+        tab.session = "session"
+        never = asyncio.get_running_loop().create_future()
+
+        async def blocked_call(*args, **kwargs):
+            return await never
+
+        browser.cdp = SimpleNamespace(call=blocked_call, connected=True)
+
+        async def open_prompt():
+            await asyncio.sleep(0.05)
+            tab.dialog = "beforeunload"
+            tab.dialog_sequence += 1
+            tab.notify_lifecycle()
+
+        prompt = asyncio.create_task(open_prompt())
+        started = asyncio.get_running_loop().time()
+        with self.assertRaises(OperationError) as error:
+            await tab.evaluate_page("1")
+        await prompt
+        self.assertEqual(error.exception.details["code"], "page_evaluation_failed")
+        self.assertLess(asyncio.get_running_loop().time() - started, 1)
+        with self.assertRaises(OperationError):
+            await tab.evaluate_page("1")

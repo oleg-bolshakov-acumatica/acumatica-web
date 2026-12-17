@@ -5,7 +5,7 @@ import re
 
 
 SERVICE = "acumatica-site-mcp"
-VERSION = "0.6.7"
+VERSION = "0.6.8"
 CONTRACT_VERSION = 1
 MAX_MESSAGE = 1024 * 1024
 MAX_CALL_SECONDS = 120
@@ -21,7 +21,7 @@ class OperationError(Exception):
         context = {key: problem[key] for key in ("fallback", "candidates", "dialog", "dialog_detail", "coverage", "coverage_reason",
                     "popup_closed", "editor_closed", "capability", "editor", "application_build", "obstruction",
                     "availability", "missing", "foreground", "metrics", "property", "busy", "processing",
-                    "pending_client_work", "reason", "dialog_kind", "blocking_tab_id", "recovery_record_ref")
+                    "pending_client_work", "reason", "expected", "dialog_kind", "blocking_tab_id", "recovery_record_ref")
                    if key in problem and len(json_bytes(problem[key])) <= 16000}
         return cls(problem["code"], problem["message"], problem.get("outcome", "unknown"), **context)
 
@@ -126,9 +126,10 @@ TOOLS = {
         tool("get_screen_help", "Open contextual Help for the current screen and list its sections. Supply a visible topic title to open it or close to dismiss inline Help.",
              {"tab_id": TAB_ID, "topic": string(256), "wait_ms": {"type": "integer", "minimum": 0, "maximum": 10000},
               "close": {"type": "boolean"}, **BUDGET}, ("tab_id",), read_only=False),
-        tool("open_screen", "Open a Modern UI screen by ScreenID. Use refresh to reload. To explicitly discard changes, pass discard_changes=true with refresh and the current record_ref. To abandon a stuck dialog, also supply its observed abandon_dialog_ref. This does not cancel server work. Use detail=full for the whole snapshot.",
+        tool("open_screen", "Open a Modern UI screen by ScreenID, or one record with key (the names of record_ref.key). Use refresh to reload. To explicitly discard changes, pass discard_changes=true with refresh and the current record_ref, or the shared screen_ref on a screen without a record. To abandon a stuck dialog, also supply its observed abandon_dialog_ref. This does not cancel server work. Use detail=full for the whole snapshot.",
              {"tab_id": TAB_ID, "screen_id": SCREEN_ID, "refresh": {"type": "boolean", "default": False},
-              "discard_changes": {"type": "boolean"}, "record_ref": RECORD, "abandon_dialog_ref": TAB_ID,
+              "key": KEY, "discard_changes": {"type": "boolean"}, "record_ref": RECORD, "screen_ref": CONTROL,
+              "abandon_dialog_ref": TAB_ID,
               "detail": {**string(7), "enum": ["summary", "full"], "default": "summary"}, **BUDGET},
              ("tab_id", "screen_id"), read_only=False),
         tool("inspect_screen", "Inspect the visible Modern UI. The result carries one shared reference (ref): a control reference is ref plus the control's name, view, or container. Supply a target to return only fields, grids, actions, or screen tabs.",
@@ -250,7 +251,14 @@ def schema_problem(rule, value, path=""):
                 return problem
             if key in properties and not matches(properties[key], value[key]):
                 return schema_problem(properties[key], value[key], path + key + ".")
-    return {"property": path.rstrip(".")} if path else {}
+    if not path:
+        return {}
+    # The constraint the value failed, so the caller can correct it without reading the whole schema.
+    expected = {key: rule[key] for key in ("type", "enum", "minimum", "maximum", "minLength", "maxLength", "maxItems")
+                if key in rule}
+    if "enum" in expected:
+        expected["enum"] = expected["enum"][:12]
+    return {"property": path.rstrip("."), **({"expected": expected} if expected else {})}
 
 
 def validate_arguments(name, args):

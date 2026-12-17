@@ -134,7 +134,10 @@ class Training:
             settings = self.profiles.get(name)
             if settings is None:
                 raise OperationError("training_profile_missing", "Configure the named training profile in the "
-                                     "backend, or supply username and password in the call.")
+                                     "backend, or supply username and password in the call.",
+                                     **({"fallback": "sign_in_demo(tab_id, username, password, expected_base_url) with "
+                                                     "the verified base URL of the intended test site"}
+                                        if self.inline_credentials else {}))
         expected = settings["tenant"]
         if tenant and expected and tenant.strip().casefold() != expected.strip().casefold():
             raise OperationError("training_tenant_mismatch", "The requested tenant differs from the training profile.")

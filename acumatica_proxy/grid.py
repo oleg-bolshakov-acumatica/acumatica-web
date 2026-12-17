@@ -25,6 +25,11 @@ ROW_BYTES = 85000
 GRID_READ_SECONDS = 12
 
 
+def reachable(data):
+    """A grid editor accepts input at its rendered point or, when covered by its own wrapper, through its focus."""
+    return data.get("edit_point") or bool(data.get("grid_editor_open") and data.get("focused") and data.get("editor_ref"))
+
+
 def matches_cell(observed, expected, editor):
     if editor == "check-box":
         return observed is expected
@@ -101,7 +106,11 @@ class Grid:
                 raise OperationError("grid_checkbox_unavailable", "This cell does not show a supported checkbox.",
                                      fallback="Use read_visible, then press_control(role=checkbox) if a unique "
                                               "visible label identifies the same cell.")
-            if row_index is not None:
+            # A grid view model identity stays the same while the row is edited; later reads follow it.
+            model_row = target.get("row_identity") == "model" and bool(target.get("row_id"))
+            if model_row:
+                row_id = target["row_id"]
+            elif row_index is not None:
                 render_id, rendered_key = target.get("row_render_id"), target.get("rendered_key")
                 if not render_id:
                     raise OperationError("grid_cell_unresolved", "The row has no verifiable rendered identity.")
@@ -112,11 +121,11 @@ class Grid:
                         "row_index": target.get("row_index"), "row_id": target.get("row_id")}
             if checkbox and target.get("read_only"):
                 raise OperationError("grid_cell_read_only", "This checkbox is read-only.")
-            if not checkbox and not target.get("edit_point") and not target.get("cell_point"):
+            if not checkbox and not reachable(target) and not target.get("cell_point"):
                 raise OperationError("grid_cell_unavailable", "Inspect the visible cell and its edit permissions.",
                                      **({"obstruction": target["obstruction"]} if target.get("obstruction") else {}))
             opened_editor = False
-            if not checkbox and not target.get("edit_point"):
+            if not checkbox and not reachable(target):
                 async with focus_scope(tab, target, read) as target:
                     self.ui.require_ready(target, allow_dialog=True)
                     if target.get("matches") != 1 or target.get("column") != column or not target.get("cell_point"):
@@ -124,17 +133,18 @@ class Grid:
                     await tab.click(target["cell_point"], count=2)
                 opened_editor = True
                 target, _ = await self.ui.wait(
-                    lambda: read(True), lambda data: data.get("edit_point") or data["state"] != "ready", seconds=2)
+                    lambda: read(True), lambda data: reachable(data) or data["state"] != "ready", seconds=2)
                 self.ui.require_ready(target or before, allow_dialog=True)
             editor = (target or {}).get("editor")
-            if not checkbox and (not target or not target.get("edit_point") or editor not in {
+            if not checkbox and (not target or not reachable(target) or editor not in {
                     "text", "number", "textarea", "qp-number-editor", "qp-mask-editor", "qp-datetime-edit",
                     "qp-datetime-edit-utc", "qp-time-span",
                     "qp-drop-down", "qp-selector"} or editor_role and editor in {"qp-drop-down", "qp-selector"}):
                 if target and target.get("grid_editor_open"):
                     closed = False
-                    if opened_editor and target.get("focused") and target.get("matches") == 1:
-                        await tab.key("Escape")
+                    if opened_editor and target.get("matches") == 1:
+                        # Ctrl+Enter ends the untouched edit. Escape would cancel every uncommitted change of the row.
+                        await self.end_grid_edit(tab, lambda: read(True))
                         _, closed = await self.ui.wait(lambda: read(True), lambda data: (
                             data["state"] == "ready" and data.get("matches") == 1
                             and not data.get("grid_editor_open")), seconds=0.45)
@@ -145,8 +155,10 @@ class Grid:
             await tab.observe_network()
             target = await read(not checkbox)
             self.ui.require_ready(target, allow_dialog=True)
-            witness = {name: value for name, value in previous_row.items() if name != column}
+            # Without a model identity, the other cells witness that the editor opened on the same row.
+            witness = {} if model_row else {name: value for name, value in previous_row.items() if name != column}
             if (target.get("matches") != 1 or target.get("column") != column or target.get("editor") != editor or
+                    (model_row and target.get("row_id") != row_id) or
                     any((target.get("row_values") or {}).get(name) != value for name, value in witness.items())):
                 raise OperationError("grid_cell_unresolved", "The row changed before editing. Read it again.")
             if checkbox and target.get("value") == expected:
@@ -154,7 +166,7 @@ class Grid:
                         "row_index": target.get("row_index"), "row_id": target.get("row_id")}
             if checkbox and target.get("read_only"):
                 raise OperationError("grid_cell_read_only", "This checkbox is read-only.")
-            point = target.get("cell_point" if checkbox else "edit_point")
+            point = target.get("cell_point") if checkbox else reachable(target)
             if not point:
                 raise OperationError("grid_cell_unavailable", "The intended cell or editor is no longer available.")
 
@@ -195,21 +207,37 @@ class Grid:
                     async def choice(control=None):
                         return await read(True, choice_value=expected, choice_commit=control)
 
+                    # A Modern UI grid ends the edit with its own Ctrl+Enter from the focused editor. A scripted
+                    # blur leaves focus outside the grid and the choice uncommitted.
                     selected, _ = await self.ui.choose_option(
-                        tab, choice, "grid_option_unresolved", allow_dialog=True, commit=True)
+                        tab, choice, "grid_option_unresolved", allow_dialog=True, commit=False)
                     expected = selected["shown"]
                     dispatched = True
+                    if (await read(True)).get("active_editor"):
+                        await self.end_grid_edit(tab, lambda: read(True))
+                    else:
+                        selected, _ = await self.ui.choose_option(
+                            tab, choice, "grid_option_unresolved", allow_dialog=True, commit=True)
                 else:
                     async def active_editor(check=None):
                         return await read(True, text_check=check)
 
                     standard = target.get("standard_grid_editor")
-                    blur = editor in {"textarea", "qp-selector", "qp-time-span", "qp-datetime-edit", "qp-datetime-edit-utc"}
+                    multiline = editor == "textarea" and standard
+                    # A grid time span commits with the grid's Ctrl+Enter. Its input lies under a wrapper that
+                    # opens the selector on click, so a click-based commit cannot reach it.
+                    blur = not multiline and (editor in {"textarea", "qp-selector", "qp-datetime-edit",
+                                                         "qp-datetime-edit-utc"} or editor == "qp-time-span" and not standard)
+                    # A multi-line editor keeps Enter and Ctrl+Enter, and a click elsewhere does not commit it.
+                    # Shift+Tab is the grid's own cell navigation: it commits the cell and, unlike Tab in the last
+                    # cell, never adds a row.
                     delivered = await self.ui.guarded_text(
                             tab, base, target, expected, active_editor, allow_dialog=True, commit=blur,
-                            finish_key=None if blur else "Enter" if standard else "Tab",
-                            modifiers=2 if standard else 0, error_code="grid_focus_unconfirmed")
+                            finish_key=None if blur else "Tab" if multiline else "Enter" if standard else "Tab",
+                            modifiers=8 if multiline else 2 if standard else 0, error_code="grid_focus_unconfirmed")
                     dispatched = True
+                    if delivered and multiline:
+                        await self.end_grid_edit(tab, active_editor)
                     if delivered and blur and standard:
                         active, _ = await self.ui.wait(active_editor, lambda data: (
                             data["state"] != "ready" or not data.get("grid_editor_open") or
@@ -251,8 +279,8 @@ class Grid:
             exact = (result and result.get("state") == "ready" and result.get("matches") == 1
                      and result.get("column") == column and result.get("dialog_ref") == before.get("dialog_ref"))
             if exact:
-                # The row is still resolved: report the observed cell and its renewed row reference, because
-                # row_id carries a value hash and changes with every committed cell.
+                # The row is still resolved: report the observed cell and its current row reference. A rendered
+                # row_id carries a value hash and changes with every committed cell; a model row_id does not.
                 output["observed_value"] = field_value(result)
                 if result.get("grid_editor_open") and matches_cell(result.get("editor_value"), expected, editor):
                     output["edit_state"] = "input_in_editor"
@@ -269,11 +297,12 @@ class Grid:
             if exact and (updated or dispatched) and not before.get("dialog"):
                 if updated or field_value(result) != previous_row.get(column):
                     tab.observed_dirty = before.get("record_ref")
-                handle = json_bytes(key) if key else rendered_key or row_id
+                handle = row_id if model_row else json_bytes(key) if key else rendered_key or row_id
                 self.ui.track_edit(tab, before.get("record_ref"), ("cell", identity(grid_ref), handle, column),
                                    {"grid": grid_ref, "key": key or {}, "rendered_key": rendered_key,
-                                     "column": column, "value": expected, "editor": editor, "pending": not updated,
-                                     "section_path": result.get("section_path", target.get("section_path", []))})
+                                    "row_id": row_id if model_row else None,
+                                    "column": column, "value": expected, "editor": editor, "pending": not updated,
+                                    "section_path": result.get("section_path", target.get("section_path", []))})
             if updated:
                 changed = {name: {"previous": previous_row.get(name), "value": value}
                            for name, value in (result.get("row_values") or {}).items()
@@ -285,6 +314,22 @@ class Grid:
             if result and result.get("dialog"):
                 output["dialog"] = result["dialog"]
             return output
+
+    async def end_grid_edit(self, tab, observe, attempts=3):
+        """Leave grid edit mode with the grid's Ctrl+Enter from a focused single-line editor. Never send Escape:
+        the grid answers it by cancelling every uncommitted change of the row."""
+        for _ in range(attempts):
+            current, _ = await self.ui.wait(observe, lambda data: data["state"] != "ready" or not data.get(
+                "active_editor") or data["active_editor"].get("focused"), seconds=1)
+            editor = (current or {}).get("active_editor")
+            if not current or current["state"] != "ready" or not editor or not editor.get("focused"):
+                return
+            if editor.get("multiline"):
+                # Typing Ctrl+Enter here would add a line break to an untouched cell. Move on to another cell.
+                await tab.key("Tab", modifiers=8)
+                continue
+            await tab.key("Enter", modifiers=2)
+            return
 
     async def read_once(self, tab, base, ref, guard, limit=200, *, columns=None):
         result = await self.ui.read(tab, base, "grid_read", ref=ref, limit=limit, columns=columns, **guard)
@@ -602,6 +647,9 @@ class Grid:
                       **({"start_index": start_index} if start_index is not None else {})}
             if summaries:
                 output["summary_rows"] = [{**self.shape_row(row, columns), "row_kind": "summary"} for row in summaries]
+            if data.get("totals"):
+                # Footer totals cover the whole grid, not only the rows read.
+                output["totals"] = data["totals"]
             if repeated_rows:
                 output["repeated_rows"] = repeated_rows
             if first.get("unconfirmed_empty"):

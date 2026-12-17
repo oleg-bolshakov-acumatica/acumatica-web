@@ -16,6 +16,7 @@ from .cdp import CDP, WebSocket
 
 LOG = logging.getLogger(__name__)
 DEBUG_PATH = re.compile(r"/devtools/browser/[A-Za-z0-9._-]+")
+SLOW_CDP_SECONDS = 1.0
 KEY_CODES = {"Backspace": 8, "Tab": 9, "Enter": 13, "Escape": 27, "Home": 36, "ArrowDown": 40}
 APP_DIR = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Google" / "Chrome" / "User Data"
 MANAGED_DIR = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "AcumaticaSiteMCP" / "Chrome"
@@ -107,6 +108,7 @@ class Tab:
         self.browser, self.target_id = browser, target_id
         self.id = uuid4().hex
         self.session = None
+        self.focus_emulated = False
         self.lock = asyncio.Lock()
         self.url = None
         self.site = None
@@ -115,6 +117,7 @@ class Tab:
         self.dialog = None
         self.dialog_sequence = 0
         self.last_verified_record = None
+        self.last_verified_screen = None
         self.pending_row_delete = None
         self.pending_dialog_reply = None
         self.unconfirmed_action = None
@@ -154,8 +157,18 @@ class Tab:
             })
             self.session = response["sessionId"]
             await self.browser.cdp.call("Page.enable", session=self.session)
+            # The managed window rarely holds OS focus while an agent works. Without focus, Modern UI defers the
+            # focus and blur handlers that commit editors and toolbar clicks. Emulate a focused page for this session.
+            try:
+                await self.browser.cdp.call("Emulation.setFocusEmulationEnabled", {"enabled": True},
+                                            session=self.session)
+            except OperationError:
+                self.focus_emulated = False
+            else:
+                self.focus_emulated = True
         input_method = method.startswith("Input.") or method == "Page.bringToFront"
         async with self.input_lock if input_method else nullcontext():
+            started = asyncio.get_running_loop().time()
             try:
                 return await self.browser.cdp.call(method, params, session=self.session)
             except OperationError as error:
@@ -163,6 +176,11 @@ class Tab:
                 if enriched is error:
                     raise
                 raise enriched from error
+            finally:
+                elapsed = asyncio.get_running_loop().time() - started
+                if elapsed >= SLOW_CDP_SECONDS:
+                    # Method and duration only: parameters can carry page data or input.
+                    LOG.info("slow CDP call method=%s elapsed_ms=%.0f", method, elapsed * 1000)
 
     async def click(self, point, *, count=1):
         coordinates = {axis: point[axis] for axis in ("x", "y")}
@@ -225,10 +243,33 @@ class Tab:
             await self.command("Runtime.enable")
             self.network_enabled = True
 
+    async def page_command(self, method, params):
+        """Run a command that needs the page's renderer. A native dialog (beforeunload, alert) blocks the renderer
+        until it closes, so stop waiting as soon as one opens instead of running into the CDP timeout."""
+        if self.dialog:
+            raise OperationError("page_evaluation_failed", "A native page dialog is open.")
+        opened = self.dialog_sequence
+        call = asyncio.ensure_future(self.command(method, params))
+        try:
+            while True:
+                changed = asyncio.ensure_future(self.lifecycle.wait())
+                try:
+                    done, _ = await asyncio.wait({call, changed}, return_when=asyncio.FIRST_COMPLETED)
+                finally:
+                    changed.cancel()
+                if call in done:
+                    return call.result()
+                if self.dialog and self.dialog_sequence != opened:
+                    raise OperationError("page_evaluation_failed", "A native page dialog interrupted the read.")
+        finally:
+            if not call.done():
+                call.cancel()
+                await asyncio.gather(call, return_exceptions=True)
+
     async def evaluate(self, expression, *, origin=None):
         if self.world is None:
             frame = (await self.command("Page.getFrameTree"))["frameTree"]["frame"]
-            context = await self.command("Page.createIsolatedWorld", {
+            context = await self.page_command("Page.createIsolatedWorld", {
                 "frameId": frame["id"], "worldName": "Acumatica Site MCP",
             })
             self.world = frame.get("securityOrigin"), context["executionContextId"]
@@ -236,7 +277,7 @@ class Tab:
         if origin is not None and world_origin != origin:
             raise OperationError("tab_site_changed", "The tab navigated away from the verified site.")
         try:
-            response = await self.command("Runtime.evaluate", {
+            response = await self.page_command("Runtime.evaluate", {
                 "expression": expression, "contextId": context_id,
                 "awaitPromise": True, "returnByValue": True, "userGesture": False,
             })
@@ -248,6 +289,16 @@ class Tab:
         value = response.get("result", {}).get("value")
         return value
 
+    async def evaluate_page(self, expression):
+        """Evaluate a fixed reader in the page's main world. Return None when the page cannot answer."""
+        response = await self.page_command("Runtime.evaluate", {
+            "expression": expression, "returnByValue": True, "awaitPromise": False,
+            "userGesture": False, "silent": True,
+        })
+        if "exceptionDetails" in response:
+            return None
+        return response.get("result", {}).get("value")
+
 
 class Browser:
     def __init__(self, profile, managed):
@@ -256,6 +307,8 @@ class Browser:
         self.cdp, self.endpoint = None, None
         self.state = "not_checked"
         self.unconfirmed_connection = None
+        # A port file left behind by a Chrome that has exited. Chrome writes a new file when it starts again.
+        self.stale_endpoint = None
         self.tabs = {}
         self.read_only_targets = set()
         self.openers = {}
@@ -326,6 +379,7 @@ class Browser:
                 elif method == "Page.navigatedWithinDocument":
                     tab.record_link = None
                     tab.last_verified_record = None
+                    tab.last_verified_screen = None
                     tab.notify_lifecycle()
                 elif not params.get("frame", {}).get("parentId"):
                     tab.navigation_epoch += 1
@@ -334,6 +388,7 @@ class Browser:
                     tab.observed_dirty = None
                     tab.tracked_edits = None
                     tab.last_verified_record = None
+                    tab.last_verified_screen = None
                     tab.pending_row_delete = None
                     tab.record_link = None
                     tab.draft = None
@@ -382,8 +437,10 @@ class Browser:
                 result["action"] = "Allow the debugging connection in Chrome if prompted."
             elif state in ("connect_timeout", "connection_denied", "connection_cancelled"):
                 result["action"] = "When ready to allow the debugging connection in Chrome, call list_sites with retry_chrome=true."
-        elif state in {"debugging_unavailable", "connection_failed"}:
-            result["action"] = "Use open_site with the intended URL when managed Chrome still needs to start."
+        elif state in {"debugging_unavailable", "not_running"}:
+            result["action"] = "Managed Chrome is not running. open_site with the intended URL starts it."
+        elif state == "connection_failed":
+            result["action"] = "Use open_site with the intended URL; it starts managed Chrome when needed."
         return result
 
     async def connect(self, timeout=None, *, retry_confirmation=False):
@@ -400,6 +457,9 @@ class Browser:
                 return False
             if self.cdp is not None and self.cdp.connected and self.endpoint == endpoint:
                 return True
+            if endpoint == self.stale_endpoint:
+                self.state = "not_running"
+                return False
             if self.unconfirmed_connection and self.unconfirmed_connection[0] == endpoint and not retry_confirmation:
                 self.state = self.unconfirmed_connection[1]
                 return False
@@ -423,6 +483,12 @@ class Browser:
             except OperationError as error:
                 self.state = {"debug_connection_denied": "connection_denied",
                               "chrome_timeout": "connect_timeout"}.get(error.details["code"], "connection_failed")
+            except ConnectionRefusedError:
+                # Nothing listens on the recorded port: this Chrome is no longer running.
+                self.state = "not_running"
+                if self.managed:
+                    # The managed profile always starts Chrome on a new port, so this endpoint stays dead.
+                    self.stale_endpoint = endpoint
             except (OSError, ValueError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
                 self.state = "connection_failed"
             except asyncio.CancelledError:

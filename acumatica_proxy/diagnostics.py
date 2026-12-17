@@ -95,6 +95,8 @@ class Diagnostics:
         if getattr(tab, "action_navigation", None):
             async with tab.lock:
                 navigation = await self.ui.action_navigation(tab, base, result.get("screen_id"), check_source=True)
+                if not any(item.get("status") == "in_progress" for item in result.get("observations", ())):
+                    navigation.update(await self.ui.action_destination(tab, base))
         return {**result, **navigation, "tab_id": tab_id, "observation_changed": result["observation_id"] != after,
                 "checked_at": datetime.now(timezone.utc).isoformat(),
                 "correlation": "visible_ui_only"}

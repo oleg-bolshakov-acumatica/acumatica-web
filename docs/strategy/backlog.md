@@ -143,6 +143,8 @@ Open. The December 15–16 run adds work on Save persistence in off-tab grids, e
 
 Version 0.6.7 was installed in both workspaces and passed the local fixture and delivery checks. The QA replay remains open until the standalone backends are available. [Release evidence](../delivery/workspace-0.6.7.md#verification)
 
+Version 0.6.8 expands verified app state, grid commits and Save checks, keyed navigation, toolbar menus, and operation destinations. The full Projects & Construction replay and deferred D6 and D16 checks remain tracked in the remediation register. [Release notes](../delivery/workspace-0.6.8.md) · [Remediation register](../implementation/0.6.8-live-remediation.md)
+
 ## Technical review of 0.5.1
 
 Reviewed `5fbe7c9..b58aac8` against the [concept](concept.md) and [project contract](../../AGENTS.md). Both clients use the same Python facade and tool catalog. Chrome and DOM interaction stay in the backend. The old per-screen action table, project key defaults and template-specific dialog reply have been removed. Keep that separation when addressing the findings below.

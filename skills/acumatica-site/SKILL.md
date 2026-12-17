@@ -7,6 +7,8 @@ description: Work in a live Acumatica ERP site in Modern UI through the Acumatic
 
 This skill covers how to operate any Acumatica screen economically and safely. It holds no business scenario. A task such as analyzing a support request supplies its own goal and the screens involved.
 
+The tools act as a careful user acts in Modern UI: every change goes through the rendered screen, and every result states what was observed. Trust a result only as far as its evidence goes. When the tools cannot perform or verify a step, report the gap and follow rules 11, 12 and 14. Do not work around it with another browser channel, page scripts, or repeated input.
+
 ## Operating rules
 
 1. **Reuse one tab.** Call `list_sites` once, keep the `tab_id`, and call it again only after `stale_tab` (the tab closed or the backend restarted).

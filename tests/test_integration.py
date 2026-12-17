@@ -524,6 +524,11 @@ class ProcessTests(unittest.TestCase):
             self.assertEqual(snapshot["record_ref"]["key"], {"Project.ContractCD": "MCP0001"})
             self.assertEqual(snapshot["fields"][0]["editor_kind"], "text")
             self.assertEqual(snapshot["actions"], [])
+            actions = facade.tool("inspect_screen", tab_id=tab_id, target={"kind": "actions"})
+            names = [action["name"] for action in actions["actions"]]
+            self.assertEqual(names.count("Activate"), 1)
+            self.assertEqual(names.count("Review"), 1)
+            self.assertNotIn("FixtureReview", names)
             offscreen = facade.tool("open_site", url=base + "Main?ScreenId=AA100002&FixtureScrollAction=1")["tab_id"]
             toolbar = facade.tool("inspect_screen", tab_id=offscreen, target={"kind": "actions", "name": "Reveal"})
             self.assertEqual([action["name"] for action in toolbar["actions"]], ["Reveal"])
@@ -810,7 +815,9 @@ class ProcessTests(unittest.TestCase):
             facade.tool("open_screen", **args, refresh=True)
             listing = facade.tool("inspect_screen", tab_id=tab_id)
             documents = facade.tool("read_grid", tab_id=tab_id, grid_ref={**listing["ref"], "name": "Documents"}, limit=3)
-            self.assertEqual([row["values"]["Ref"] for row in documents["rows"]], ["OTHER"])
+            self.assertEqual([row["values"] for row in documents["rows"]], [{"Ref": "OTHER", "Hours": "01:00"}])
+            self.assertEqual(documents["columns"], ["Ref", "Hours"])
+            self.assertEqual(documents["totals"], {"Hours": "01:00"})
             self.assertFalse(documents["more_rows"])
 
             for editor, value, displayed in (("duration", "2h 5m", "2h 05m"), ("date", "12/16/2026", "12/16/2026")):

@@ -243,7 +243,16 @@
         }
         function renderControls() {
             const toolbar = app.querySelector(".top-bar-cont");
-            toolbar.insertAdjacentHTML("beforeend", '<button data-cmd="Activate">Activate</button>' +
+            toolbar.insertAdjacentHTML("beforeend", '<qp-tool-bar><div class="qp-tool-bar qp-tool-bar-no-menu">' +
+                '<ul id="FixtureCommands_full_bar">' +
+                '<li role="command" id="FixtureActivate" data-cmd="Activate" itemid="FixtureActivate">Activate</li>' +
+                '</ul></div></qp-tool-bar>' +
+                '<qp-tool-bar><div class="qp-tool-bar">' +
+                '<ul id="FixtureOverflow_full_bar" style="position:absolute;top:-10000px;left:-10000px;width:200px">' +
+                '<li role="command" data-cmd="" itemid="FixtureReview">Review</li></ul>' +
+                '<ul id="FixtureOverflow_bar">' +
+                '<li role="command" id="FixtureReview" data-cmd="Review" itemid="FixtureReview">Review</li>' +
+                '</ul></div></qp-tool-bar>' +
                 '<div id="pnlSettings"><div class="qp-menu" id="fixture_menu">' +
                 '<button class="qp-menu-opener">Settings</button></div></div>');
             toolbar.querySelector('[data-cmd="Activate"]').onclick = () => {
@@ -493,9 +502,12 @@
             const key = "fixture-record-operations" + (editor || "");
             let lines = JSON.parse(localStorage.getItem(key) || '[{"ID":"A","Qty":"10"},{"ID":"B","Qty":"20"}]');
             if (lines === null) {
-                app.innerHTML = '<qp-grid id="Documents" data-total-rows="1"><table><thead>' +
-                    '<tr><th role="columnheader" key="Ref">Reference</th></tr></thead>' +
-                    '<tbody><tr><td>OTHER</td></tr></tbody></table></qp-grid>';
+                // The footer renders column totals as a second header table, as Modern UI does.
+                app.innerHTML = '<qp-grid id="Documents" data-total-rows="1"><div class="grid-header"><table><thead>' +
+                    '<tr><th role="columnheader" key="Ref">Reference</th><th role="columnheader" key="Hours">Hours</th>' +
+                    '</tr></thead></table></div><table><tbody><tr><td>OTHER</td><td>01:00</td></tr></tbody></table>' +
+                    '<div class="grid-header is-footer"><table><thead><tr><th class="col-header"></th>' +
+                    '<th class="col-header">01:00</th></tr></thead></table></div></qp-grid>';
                 return;
             }
             if (editor && !localStorage.getItem(key)) lines[0].Qty = editor === "duration" ? "0h 00m" : "01/01/2026";
@@ -552,6 +564,10 @@
                             const inline = document.createElement("qp-inline-field");
                             inline.className = editor === "duration" ? "qp-time-span-inline" : "qp-datetime-edit-inline";
                             inline.appendChild(input);
+                            // A Modern UI grid ends the inline edit with its own Ctrl+Enter.
+                            inline.onkeydown = event => {
+                                if (event.key === "Enter" && event.ctrlKey) input.blur();
+                            };
                             qty.replaceChildren(inline);
                         } else qty.replaceChildren(input);
                         input.onblur = () => {
