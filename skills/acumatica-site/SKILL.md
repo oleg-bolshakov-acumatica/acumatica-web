@@ -44,6 +44,7 @@ The tools act as a careful user acts in Modern UI: every change goes through the
 ## Acumatica concepts that apply everywhere
 
 - A screen is identified by a ScreenID. A form with record navigation has a key made of its leading header fields. A new card shows `<NEW>` until the first save generates the key.
+- Business Date and the company and branch are shell settings. Use `inspect_shell` when they matter to the task. Reinspect the screen and its parameters after a requested change. [Shell controls](references/navigation.md#shell-controls)
 - Selecting a lookup value or changing a field can change dependent fields and can open a confirmation dialog. Read `changed_fields` and `dialog_detail` before continuing.
 - An entry form is often reached through its Primary List, a Generic Inquiry with its own ScreenID. See [navigation patterns](references/navigation.md).
 - Form and grid toolbars are separate scopes. A command can sit in the toolbar's More menu. Name the command by its technical name or exact caption.

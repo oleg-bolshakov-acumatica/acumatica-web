@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Acumatica shell fixture</title>
+<style>
+    body { font: 16px system-ui; }
+    #navBarMaster a, #navBarMaster td, #navBarMaster .child-node, #navBarMaster .single-branch { cursor: pointer; }
+    #navBarMaster, #pnlSettings { padding: 5px; }
+    #bdMenu, .branch-selector__selector { padding: 10px; }
+    .qp-menu-item { display: block; }
+    iframe { display: block; width: 95%; height: 360px; border: 0; }
+    ux-dialog { display: block; border: 1px solid; padding: 10px; }
+    [hidden] { display: none !important; }
+</style>
+<body data-screen-id="AA100001">
+<script>
+if (window === window.top) {
+    document.body.innerHTML = `
+        <header id="navBarMaster">
+            <div class="user-info"><span class="user-name no-company">Demo</span></div>
+            <div class="bd-button"><a id="btnBusinessDate" data-date="12/22/2026">12/22/2026</a>
+                <div id="bdMenu" hidden>
+                    <table id="bdCalendar"><tr><td><select id="bdCalendar_ms"></select></td>
+                        <td><select id="bdCalendar_ys"></select></td></tr>
+                        <tr><td colspan="2"><table id="bdCalendarDT"><tbody><tr></tr></tbody></table></td></tr></table>
+                    <button id="btnBdOK">OK</button><button id="btnBdCancel">Cancel</button>
+                </div>
+            </div>
+            <div id="branch-selector"><a class="branch-selector__button"></a>
+                <div class="branch-selector__selector" hidden>
+                    <div class="branch-selector__search-box"><input aria-label="Search"></div>
+                    <div class="branch-selector__tree">
+                        <div><div class="company selected">GROUP - Group Company</div>
+                            <div class="child-node selected">NORTH - North Branch</div><div class="child-node">SOUTH - South Branch</div></div>
+                        <div><div class="single-branch">SOLO - Solo Company</div></div>
+                    </div>
+                </div>
+            </div>
+        </header>
+        <iframe id="main" name="main" src="/Demo/Main?ScreenId=AA100001&amp;FixtureShell=frame"></iframe>`;
+    const find = id => document.getElementById(id);
+    const reloadScreen = () => { const frame = find("main"); frame.src = frame.src; };
+    let committed = [2026, 11, 22], day = 22;
+    const calendar = find("bdMenu"), year = find("bdCalendar_ys"), month = find("bdCalendar_ms"),
+        row = find("bdCalendarDT").querySelector("tr"), headerDate = find("btnBusinessDate");
+    const range = (start, count) => Array.from({length: count}, (_, i) => start + i);
+    month.innerHTML = range(0, 12).map(value => `<option value="${value}">${value + 1}</option>`).join("");
+    const draw = (y, m) => {
+        year.innerHTML = range(y - 5, 11).map(value => `<option>${value}</option>`).join("");
+        year.value = y;
+        month.value = m;
+        row.innerHTML = range(1, new Date(y, m + 1, 0).getDate()).map(value =>
+            `<td class="calendarD${value === day ? " calendarSD" : ""}">${value}</td>`).join("");
+    };
+    headerDate.onclick = () => { day = committed[2]; draw(...committed); calendar.hidden = false; };
+    year.onchange = month.onchange = () => { day = 1; draw(Number(year.value), Number(month.value)); };
+    row.onclick = event => { day = Number(event.target.textContent); draw(Number(year.value), Number(month.value)); };
+    find("btnBdCancel").onclick = () => { calendar.hidden = true; };
+    find("btnBdOK").onclick = () => {
+        committed = [Number(year.value), Number(month.value), day];
+        headerDate.textContent = headerDate.dataset.date = `${committed[1] + 1}/${day}/${year.value}`;
+        calendar.hidden = true;
+        reloadScreen();
+    };
+    const selector = document.querySelector(".branch-selector__selector"), opener = document.querySelector(".branch-selector__button");
+    const label = (company, branch) => opener.innerHTML = `<div class="branch-selector__selected-branch ${company ? "has-parent" : ""}">
+        ${company ? `<div class="selected-company-name">${company}</div>` : ""}<div class="child-branch-name">${branch}</div></div>`;
+    label("Group Company", "North Branch");
+    opener.onclick = () => { selector.hidden = !selector.hidden; };
+    selector.querySelectorAll(".child-node, .single-branch").forEach(el => el.onclick = () => {
+        selector.querySelectorAll(".selected").forEach(row => row.classList.remove("selected"));
+        el.classList.add("selected");
+        const group = el.parentElement.querySelector(".company");
+        group?.classList.add("selected");
+        label(group?.textContent.split(" - ")[1], el.textContent.split(" - ")[1]);
+        selector.hidden = true;
+        reloadScreen();
+    });
+} else {
+    document.body.innerHTML = `<qp-screen data-screen-id="AA100001" data-dirty="false">
+        <div class="top-bar-cont" data-form-toolbar><button data-cmd="EditDraft">Edit Draft</button></div>
+        <div id="pnlSettings"><div class="qp-menu" id="settings"><button class="qp-menu-opener">Settings</button></div></div>
+        <div id="settings_items" hidden><button class="qp-menu-item" id="link">Get Link</button>
+            <button class="qp-menu-item" id="trace">Trace...</button><button class="qp-menu-item" id="about">About...</button></div>
+        <div data-screen-ready="true">Screen contents</div></qp-screen>`;
+    const menu = document.getElementById("settings_items");
+    document.querySelector(".qp-menu-opener").onclick = () => { menu.hidden = !menu.hidden; };
+    document.getElementById("link").onclick = () => {
+        menu.hidden = true;
+        document.querySelector("qp-screen").insertAdjacentHTML("beforeend", `<ux-dialog id="pnlLinkShow" role="dialog">
+            <input id="externalLink" readonly><button id="link_cancel_btn">Cancel</button></ux-dialog>`);
+        document.getElementById("externalLink").value = location.origin + "/Demo/(W(2))/Main?ScreenId=AA100001&token=fixture-only";
+        const dialog = document.getElementById("pnlLinkShow"), cancel = document.getElementById("link_cancel_btn");
+        cancel.onclick = () => dialog.remove();
+        dialog.onkeydown = event => { if (event.key === "Escape") dialog.remove(); };
+        cancel.focus();
+    };
+    document.querySelector('[data-cmd="EditDraft"]').onclick = () => { document.querySelector("qp-screen").dataset.dirty = "true"; };
+}
+</script>

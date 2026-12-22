@@ -23,6 +23,11 @@
         }
         context[name] = values.size === 1 ? [...values][0] : null;
     }
+    if (shell && !overrides.company && !context.company && context.branch &&
+        [...page.querySelectorAll("#branch-selector .branch-selector__selected-branch:not(.has-parent) .child-branch-name")]
+            .some(visible)) {
+        context.company = context.branch;
+    }
     if (!context.tenant && !overrides.tenant && shell &&
         [...page.querySelectorAll(".user-info .user-name.no-company")].some(visible) &&
         !page.querySelector('#userMenu li[role="checkbox"][data-name], #userMenu #txtCompany, #userMenu #ddCompany')) {

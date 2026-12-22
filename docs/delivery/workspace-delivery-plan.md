@@ -153,7 +153,7 @@ Run from `codex-web`. Use a clean workspace branch.
 4. **Apply.** Run without `-WhatIf`. The script copies `web-mcp/`, `web-proxy/`, and the skill; merges the registration entry and the `.gitignore` line; writes the `VERSION` files; adds `-ApplyDocs` blocks to the router and README on request.
 5. **Review the diff** in the workspace and commit it on a branch. The script never commits.
 6. **Local setup by the user.** Create `web-proxy/.local/config.json` from the example, the token, and the password file. Do this once per machine.
-7. **Check.** `web-mcp/scripts/Check-WebMcp.ps1` (config, 28-tool catalog, catalog hash). Start the backend with `web-proxy/Start.ps1` and run `web-proxy/scripts/Smoke-Test-WebProxy.ps1`. Enable the server for a session and confirm it in `/mcp` (Claude Code) or the Codex server list.
+7. **Check.** Run `web-mcp/scripts/Check-WebMcp.ps1` and compare the discovered tools with the release catalog. Start the backend with `web-proxy/Start.ps1` and run `web-proxy/scripts/Smoke-Test-WebProxy.ps1`. Enable the server for a session and confirm it in `/mcp` (Claude Code) or the Codex server list.
 8. **Acceptance on the training site,** from both clients: `list_sites`, `open_site`, `get_site_info`, `sign_in_demo`, open a screen by name with `find_screen`, read a record with `read_record`, one edit and save with the policy raised, then `set_tab_mode` read-only refusing an edit. Use one of the acceptance scenarios from `codex-web`.
 9. **Behavior check.** Run the skill's checks 1 to 12 plus the two new ones in each client. The agent must offer, not start.
 

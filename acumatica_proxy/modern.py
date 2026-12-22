@@ -284,6 +284,8 @@ class Modern:
                 observed.get(name) == data.get(name) for name in ("screen_id", "context", "key_fields", "field_count"))
             data = {**observed, "blank_form": bool(observed.get("blank_form") or stable)}
         core = {"tab_id": tab.id, "base_url": base, "screen_id": data.get("screen_id")}
+        revision = getattr(tab, "context_revision", 0)
+        reference_core = {**core, "context_revision": revision} if revision else core
         key = self.record_key(data)
         context = data.get("context", {})
         draft = tab.draft
@@ -301,7 +303,7 @@ class Modern:
         shared = None
         if data.get("state") == "ready" and core["screen_id"] and not record_settling:
             # One reference per result. A control reference is this plus the control's name, view or container.
-            shared = {**core, "context": {name: context.get(name) for name in CONTEXT}}
+            shared = {**reference_core, "context": {name: context.get(name) for name in CONTEXT}}
             if key:
                 shared["record_key"] = key
             if draft:
@@ -311,7 +313,7 @@ class Modern:
         draft_key = {name: "<NEW>" for name in self.key_fields(data)} if draft else None
         key_for_save = key or draft_key
         if key_for_save and data.get("modern", data["state"] == "ready"):
-            record_ref = {**core, "key": key_for_save, **{name: context.get(name) for name in CONTEXT}}
+            record_ref = {**reference_core, "key": key_for_save, **{name: context.get(name) for name in CONTEXT}}
             if draft:
                 record_ref["draft_id"] = draft["id"]
         else:
@@ -440,6 +442,8 @@ class Modern:
         blank_key = ref.get("record_key") is None and current_key and set(current_key.values()) == {"<NEW>"}
         context = {name: before["context"].get(name) for name in CONTEXT}
         if (ref["tab_id"] != tab.id or ref.get("base_url") not in (None, base)
+                or ((for_write or "context_revision" in ref) and
+                    ref.get("context_revision", 0) != getattr(tab, "context_revision", 0))
                 or ("context" in ref and ref["context"] != context)
                 or ("dialog_ref" in ref and ref["dialog_ref"] != before.get("dialog_ref"))
                 or (for_write and (ref.get("base_url") != base or ref.get("context") != context))

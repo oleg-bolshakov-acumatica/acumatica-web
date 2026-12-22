@@ -37,6 +37,87 @@
         return {x, y};
     };
 
+    const enabled = el => !el.closest('[disabled], [aria-disabled=true], .disabled, .qp-menu-item-disabled');
+
+    if (options.mode === "business_date") {
+        const header = document.querySelector("#navBarMaster");
+        const primary = one([...header?.querySelectorAll('.bd-button a[id="btnBusinessDate"][data-date]') || []]);
+        const alternate = one(all(header, '#userMenu a[id="btnBusinessDate"][data-date]'));
+        const calendar = one(all(header, "#bdMenu #bdCalendar"));
+        const date = (primary || alternate)?.getAttribute("data-date")?.trim().slice(0, 80) || null;
+        const result = {date, open: Boolean(calendar), blocked: dialogs.length > 0};
+        if (result.blocked) return result;
+        if (!calendar) {
+            const opener = visible(primary) ? primary : alternate;
+            return {...result, opener: point(opener), fallback: !visible(primary),
+                user_menu: !visible(primary) && !alternate && date ? point(header?.querySelector("#btnUserMenu")) : null};
+        }
+        const menu = calendar.closest("#bdMenu");
+        const select = id => {
+            const element = one(all(calendar, id));
+            if (!element || element.tagName !== "SELECT") return null;
+            return {value: element.value, options: [...element.options].map(opt => opt.disabled ? null : opt.value),
+                point: point(element), focused: document.activeElement === element};
+        };
+        const days = all(calendar, "#bdCalendarDT .calendarD:not(.calendarWN):not(.calendarOMD)");
+        const day = one(days.filter(el => el.innerText.trim() === String(options.day)));
+        const selected = one(days.filter(el => el.classList.contains("calendarSD")));
+        return {...result, year: select("#bdCalendar_ys"), month: select("#bdCalendar_ms"),
+            day: selected ? Number(selected.innerText.trim()) : null, day_point: point(day),
+            apply: point(one(all(menu, "#btnBdOK"))), cancel: point(one(all(menu, "#btnBdCancel")))};
+    }
+
+    if (options.mode === "organization") {
+        const opener = one(all(document, "#navBarMaster #branch-selector .branch-selector__button"));
+        const owner = opener?.closest("#branch-selector");
+        const picker = owner && one(all(owner, ".branch-selector__selector"));
+        const selected = owner && one(all(opener, ".branch-selector__selected-branch"));
+        const branch = one(all(selected, ".child-branch-name"))?.innerText.trim().slice(0, 256) || null;
+        const company = one(all(selected, ".selected-company-name"))?.innerText.trim().slice(0, 256) ||
+            (selected && !selected.classList.contains("has-parent") ? branch : null);
+        const result = {company, branch, open: Boolean(picker), blocked: dialogs.length > 0};
+        if (result.blocked) return result;
+        const tree = picker && one(all(picker, ".branch-selector__tree"));
+        if (!tree) return {...result, opener: point(opener)};
+        const describe = el => {
+            const label = el.innerText.trim().replace(/\s+/g, " ").slice(0, 256);
+            const parts = label.match(/^(.+?)\s+-\s+(.+)$/);
+            return {id: parts?.[1] || null, name: parts?.[2] || label,
+                selected: el.classList.contains("selected"), enabled: enabled(el)};
+        };
+        const groups = [...tree.children].flatMap(group => {
+            const heading = one(all(group, ":scope > .company, :scope > .single-branch"));
+            if (!heading) return [];
+            const single = heading.classList.contains("single-branch");
+            const rows = single ? [heading] : all(group, ":scope > .child-node");
+            return [{...describe(heading), single_branch: single,
+                branches: rows.map(el => ({...describe(el), el}))}];
+        });
+        const matches = (entry, query) => [entry.id, entry.name].some(value => value && value === query);
+        const companies = groups.filter(group => matches(group, options.company));
+        const group = one(companies);
+        const choices = group?.branches.filter(item => options.branch ? matches(item, options.branch) : group.single_branch) || [];
+        const choice = one(choices);
+        const filtered = Boolean(one(all(picker, ".branch-selector__search-box input"))?.value);
+        const {el, ...target} = choice || {};
+        return {...result, opener: point(opener), filtered, loaded: groups.length > 0,
+            candidates: companies.length > 1 ? companies.length : choices.length,
+            branch_required: Boolean(group && !group.single_branch && !options.branch),
+            ...(choice ? {choice: {...target, company: group.name}, choice_point: point(el)} : {}),
+            ...(options.list ? {companies: groups.slice(0, 50).map(item => ({...item,
+                branches: item.branches.slice(0, 50).map(({el, ...branch}) => branch)})),
+                truncated: groups.length > 50 || groups.some(item => item.branches.length > 50)} : {})};
+    }
+
+    if (options.mode === "screen_link") {
+        const panel = one(dialogs.filter(el => el.id === "pnlLinkShow"));
+        const field = one(all(panel, 'input[id="externalLink"]'));
+        return {open: Boolean(panel), blocked: dialogs.some(el => el !== panel),
+            focused: Boolean(panel?.contains(panel.ownerDocument.activeElement) &&
+                (panel.ownerDocument === document || document.activeElement === frame)),
+            link: field?.value?.slice(0, 4096) || null, close: point(one(all(panel, "#link_cancel_btn")))};
+    }
+
     if (options.mode === "about") {
         const panel = dialogs.find(el => el.id === "pnlAbout" || /^about(?: acumatica)?(?: erp)?$/.test(
             caption(el.querySelector("h1, h2, h3, [role=heading], ux-dialog-header") || el)));
@@ -54,8 +135,15 @@
         const popup = visible(standard) ? standard : null;
         const item = options.item;
         if (popup) {
-            const exact = one(all(popup, ".qp-menu-item").filter(el => el.id.toLowerCase() === item));
-            const fallback = one(all(popup, ".qp-menu-item, [role=menuitem]").filter(el => caption(el) === item));
+            const rows = all(popup, ".qp-menu-item:not(.qp-menu-separator), [role=menuitem]");
+            if (options.list) return {open: true, close: point(owner.querySelector(".qp-menu-opener")),
+                items: rows.slice(0, 50).map(el => ({name: el.id.slice(0, 128),
+                    label: (el.querySelector(".qp-menu-label")?.innerText || text(el)).trim().slice(0, 160),
+                    enabled: enabled(el), ...(el.id.toLowerCase() === "screenid" ?
+                        {value: el.querySelector(".qp-menu-value")?.innerText.trim().slice(0, 128) || null} : {})})),
+                truncated: rows.length > 50};
+            const exact = one(rows.filter(el => el.id.toLowerCase() === item));
+            const fallback = one(rows.filter(el => caption(el) === item));
             return {point: point(exact || fallback)};
         }
         if (owner?.classList.contains("qp-selected")) return {};

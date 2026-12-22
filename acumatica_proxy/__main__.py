@@ -10,6 +10,7 @@ from .evidence import Evidence
 from .grid import Grid
 from .modern import Modern
 from .server import Application, LocalServer, REQUESTS
+from .shell_context import ShellContext
 from .sites import Sites
 from .training import Training
 
@@ -29,10 +30,13 @@ async def run(path):
     sites = Sites(browsers, config)
     training = Training(sites, config)
     modern = Modern(sites, config)
+    shell = ShellContext(modern)
     grids = Grid(modern, config.data.get("grid_key_aliases"), config.data.get("filter_operator_labels"))
     diagnostics = Diagnostics(modern)
     operations = {"list_sites": sites.list_sites, "open_site": sites.open_site,
                   "get_site_info": sites.get_site_info, "sign_in_demo": training.sign_in_demo,
+                  "inspect_shell": shell.inspect_shell, "set_business_date": shell.set_business_date,
+                  "select_organization": shell.select_organization,
                   "find_screen": sites.find_screen, "get_screen_help": sites.get_screen_help,
                   "open_screen": modern.open_screen, "inspect_screen": modern.inspect_screen,
                   "select_tab": modern.select_tab,

@@ -42,6 +42,9 @@ class FixtureSite(BaseHTTPRequestHandler):
         elif self.path.startswith("/Demo/Main?ScreenID=ShowWiki&pageid=story"):
             content_type = "text/html"
             body = b'<iframe id="main" src="/Demo/Wiki/ShowWiki.aspx?PageID=story"></iframe>'
+        elif self.path.startswith("/Demo/Main?ScreenId=AA100001&FixtureShell="):
+            content_type = "text/html"
+            body = (ROOT / "tests" / "fixtures" / "modern-shell.html").read_bytes()
         elif self.path.startswith("/Demo/Main"):
             content_type = "text/html"
             body = (ROOT / "tests" / "fixtures" / "modern-project.html").read_bytes()
@@ -917,6 +920,59 @@ class ProcessTests(unittest.TestCase):
         fresh = facade.tool("inspect_screen", tab_id=tab_id, target={"kind": "grids"})
         facade.tool("invoke_action", **args, command="Close", scope="dialog", record_ref=fresh["record_ref"],
                     screen_ref=fresh["ref"])
+
+    @unittest.skipUnless(os.environ.get("ACUMATICA_TEST_CHROME"), "Set ACUMATICA_TEST_CHROME to run in installed Chrome")
+    def test_real_chrome_changes_verified_shell_context(self):
+        site = ThreadingHTTPServer(("127.0.0.1", 0), FixtureSite)
+        self.addCleanup(site.server_close)
+        Thread(target=site.serve_forever, daemon=True).start()
+        self.addCleanup(site.shutdown)
+        base = f"http://127.0.0.1:{site.server_port}/Demo/"
+        profile = self.directory / "chrome-shell"
+        self.settings.update(chrome_data_dirs=[str(profile)], site_base_urls=[base])
+        self.save_settings()
+        self.start_chrome(profile, base + "Main?ScreenId=AA100001&FixtureShell=1")
+        self.backend()
+        with StdioSession(self.config_path) as facade:
+            tab_id = facade.tool("list_sites")["sites"][0]["tab_id"]
+            args = {"tab_id": tab_id}
+            org = facade.tool("inspect_shell", **args, target="organization")
+            self.assertTrue(org["popup_closed"], org)
+            self.assertEqual([(group["id"], [branch["id"] for branch in group["branches"]]) for group in org["companies"]],
+                             [("GROUP", ["NORTH", "SOUTH"]), ("SOLO", ["SOLO"])])
+            with self.assertRaises(OperationError) as required:
+                facade.tool("select_organization", **args, shell_ref=org["ref"], company="GROUP")
+            self.assertEqual(required.exception.details["code"], "organization_branch_required")
+
+            settings = facade.tool("inspect_shell", **args, target="settings")
+            self.assertEqual({row["name"] for row in settings["settings"]}, {"link", "trace", "about"})
+            link = facade.tool("inspect_shell", **args, target="link")
+            self.assertEqual(link["link"], {"url": base + "Main?ScreenId=AA100001", "scope": "screen"})
+            self.assertTrue(link["dialog_closed"], link)
+
+            before = facade.tool("inspect_screen", **args)
+            changed = facade.tool("set_business_date", **args, shell_ref=org["ref"], date="2020-03-01")
+            self.assertEqual((changed["state"], changed["date_iso"]), ("business_date_updated", "2020-03-01"), changed)
+            exact = facade.tool("inspect_shell", **args, target="business_date")
+            self.assertEqual(exact["date_iso"], "2020-03-01", exact)
+            self.assertTrue(exact["popup_closed"], exact)
+            with self.assertRaises(OperationError) as stale:
+                facade.tool("invoke_action", **args, screen_id="AA100001", screen_ref=before["ref"], command="EditDraft")
+            self.assertEqual(stale.exception.details["code"], "stale_reference")
+
+            selected = facade.tool("select_organization", **args, shell_ref=exact["ref"], company="SOLO")
+            self.assertEqual(selected["state"], "organization_selected", selected)
+            self.assertEqual((selected["context"]["company"], selected["context"]["branch"]), ("Solo Company", "Solo Company"))
+            fresh = facade.tool("inspect_screen", **args)
+            facade.tool("invoke_action", **args, screen_id="AA100001", screen_ref=fresh["ref"], command="EditDraft")
+            shell = facade.tool("inspect_shell", **args)
+            with self.assertRaises(OperationError) as dirty:
+                facade.tool("set_business_date", **args, shell_ref=shell["ref"], date="2020-03-02")
+            self.assertEqual(dirty.exception.details["code"], "unsaved_changes")
+            facade.tool("set_tab_mode", **args, mode="read_only")
+            with self.assertRaises(OperationError) as read_only:
+                facade.tool("select_organization", **args, shell_ref=shell["ref"], company="GROUP", branch="NORTH")
+            self.assertEqual(read_only.exception.details["code"], "read_only_tab")
 
     def start_chrome(self, profile, url):
         chrome = subprocess.Popen(

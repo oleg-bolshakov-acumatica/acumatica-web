@@ -17,7 +17,8 @@ from .cdp import CDP, WebSocket
 LOG = logging.getLogger(__name__)
 DEBUG_PATH = re.compile(r"/devtools/browser/[A-Za-z0-9._-]+")
 SLOW_CDP_SECONDS = 1.0
-KEY_CODES = {"Backspace": 8, "Tab": 9, "Enter": 13, "Escape": 27, "Home": 36, "ArrowDown": 40}
+KEY_CODES = {"Backspace": 8, "Tab": 9, "Enter": 13, "Escape": 27, "End": 35, "Home": 36,
+             "ArrowUp": 38, "ArrowDown": 40}
 APP_DIR = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Google" / "Chrome" / "User Data"
 MANAGED_DIR = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "AcumaticaSiteMCP" / "Chrome"
 
@@ -138,6 +139,7 @@ class Tab:
         self.client_errors = deque(maxlen=8)
         self.client_error_epoch = 0
         self.navigation_epoch = 0
+        self.context_revision = 0
         self.lifecycle = asyncio.Event()
 
     def notify_lifecycle(self):

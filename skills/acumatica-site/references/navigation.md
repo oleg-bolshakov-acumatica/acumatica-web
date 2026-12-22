@@ -15,3 +15,10 @@
 - **Dialogs and selectors.** A lookup opens a selector dialog. Answer it through `select_lookup`. Another dialog needs `invoke_action(scope="dialog")`.
 - **Reload.** `open_screen` with `refresh=true` reloads the current record. Use its current `record_ref` to guard the target when you have one. If a form has no Insert command, consult its Help for the supported creation method.
 - **Unsaved changes.** Navigation can stop with `unsaved_changes`. To discard authorized changes, reload the same screen with `refresh=true`, `discard_changes=true`, and the current `record_ref`. On a screen without a record, pass the current shared `ref` as `screen_ref`. For a new destination, issue a separate navigation after the reload confirms the discard.
+
+## Shell controls
+
+- Call `inspect_shell` for the date shown in the header and the current company and branch. Use `target="business_date"` for an exact ISO date when the displayed format is ambiguous. `target="organization"` lists the companies and branches the current user can see. Check `coverage` and `truncated` before concluding that a choice is absent.
+- To change Business Date, pass the shell `ref` to `set_business_date` as `shell_ref` and supply the date as `YYYY-MM-DD`. To switch organizations, use `select_organization` with the exact displayed company code or name and, for a company with separate branches, the exact branch code or name from that tree.
+- Both changes require a clean tab and may reload the screen or reset parameters. Use a fresh `inspect_screen` result before editing the form and reread the parameters before running an action. If the operation is unconfirmed, check the original tab with `inspect_shell` before considering another change. A different tab can have a different date or organization.
+- `inspect_shell(target="settings")` lists the visible Settings entries. Use `inspect_shell(target="link")` for a verified same-site link, `get_site_info(source="about")` for the displayed build, and `read_trace` for the originating screen's Trace.

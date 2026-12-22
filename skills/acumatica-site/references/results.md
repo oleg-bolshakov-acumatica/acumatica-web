@@ -14,6 +14,8 @@ Every tool result carries a `state` or an `error.code`, and an `outcome` (`not_a
 | `training_site_unknown` | The tab is not yet a recognized site (`site_unconfirmed` right after `open_site`) | Call `list_sites` until the tab shows `base_url` (the site can redirect, for example to https), then repeat `sign_in_demo`. |
 | `inline_credentials_disabled` | The operator turned off call-level logins | Stop and ask the user to sign in or to configure a profile. |
 | `dirty: true`, `dirty: false`, `dirty: null` | The application reports unsaved edits, a clean screen, or an unknown state | An open grid editor can make dirty state unknown. Verify its commit before treating the screen as clean. |
+| `business_date_updated`, `organization_selected`, `shell_screen_settling` | The shell change was observed. The screen may still be reloading. | Read the new context and screen parameters before continuing. Use fresh references. |
+| `business_date_unconfirmed`, `organization_unconfirmed` | The shell setting could not be verified | Inspect the same tab and read the effective date or organization before repeating a change. |
 | `unsaved_changes` | The screen holds unsaved edits or is blocked by its native leave prompt | Resolve whether to save or discard. For an authorized discard, use the guarded reload of the same screen. |
 | `manual_dialog`, `dialog_open` | A dialog is waiting | Read `dialog_detail` (message and buttons). Answer with `invoke_action(scope="dialog", command=<button>)` only when the choice follows from the task. Otherwise ask the user. |
 | `validation_failed` | Acumatica reported a field, grid, or form error | Read `errors` or `validation`. For a grid edit, check `editor_left_open` before continuing. Resolve the validation before saving. |

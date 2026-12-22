@@ -58,6 +58,8 @@ An application build obtained from About carries `source: "about"`. An unavailab
 
 Use `get_site_info(source="about")` to check the build shown by the site. `get_operation_status` reads visible LongRun and processing results and accepts a previous `observation_id` as `after` for a short `wait_ms`. Use `read_trace` from the form that initiated the operation and choose another `request_index` when the results identify a more relevant request.
 
+Use `inspect_shell` to read Business Date and the current company and branch. Use `target="business_date"` to verify an ambiguous localized date in the calendar, `target="organization"` for the visible company and branch tree, and `target="settings"` for the Settings menu. `inspect_shell(target="link")` reads the same-site link from Get Link. Pass the inspected shell `ref` as `shell_ref` to `set_business_date` or `select_organization`. Both changes require a clean screen and invalidate earlier references. Reinspect the screen and its parameters afterwards.
+
 Proxy requests appear in the `Start-Backend.ps1` window by default. Set `request_log` to `debug` for timings and result sizes or `off` for a quiet console. The log shows request IDs, tool names, outcomes, and durations.
 
 ## Training sign-in and Modern UI

@@ -145,6 +145,10 @@ Version 0.6.7 was installed in both workspaces and passed the local fixture and 
 
 Version 0.6.8 expands verified app state, grid commits and Save checks, keyed navigation, toolbar menus, and operation destinations. The full Projects & Construction replay and deferred D6 and D16 checks remain tracked in the remediation register. [Release notes](../delivery/workspace-0.6.8.md) · [Remediation register](../implementation/0.6.8-live-remediation.md)
 
+The December 17–20 Codex feedback and the earlier Claude replay add work on committed and persisted values, command correlation, dialog field input, and report and shell coverage. The joint plan tracks these findings and the pending live Claude replay on the installed 0.6.8 package. [ACWL feedback remediation plan](../implementation/acwl-0.6.8-feedback-plan.md)
+
+Version 0.6.9 delivers Business Date, organization selection, Settings discovery, and Get Link. The remaining items stay in the shared ACWL plan. [Release notes](../delivery/workspace-0.6.9.md)
+
 ## Technical review of 0.5.1
 
 Reviewed `5fbe7c9..b58aac8` against the [concept](concept.md) and [project contract](../../AGENTS.md). Both clients use the same Python facade and tool catalog. Chrome and DOM interaction stay in the backend. The old per-screen action table, project key defaults and template-specific dialog reply have been removed. Keep that separation when addressing the findings below.

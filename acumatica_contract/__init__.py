@@ -5,7 +5,7 @@ import re
 
 
 SERVICE = "acumatica-site-mcp"
-VERSION = "0.6.8"
+VERSION = "0.6.9"
 CONTRACT_VERSION = 1
 MAX_MESSAGE = 1024 * 1024
 MAX_CALL_SECONDS = 120
@@ -75,14 +75,18 @@ CONTROL = object_schema({
     "tab_id": TAB_ID, "base_url": BASE_URL, "screen_id": SCREEN_ID,
     "name": LABEL, "view": LABEL, "container": LABEL, "label": LABEL, "role": LABEL,
     "record_key": KEY, "draft_id": TAB_ID, "dialog_ref": TAB_ID,
+    "context_revision": integer(1, 2147483647),
     "context": object_schema(BUSINESS_CONTEXT, BUSINESS_CONTEXT),
 }, ("tab_id", "screen_id"))
+SHELL_REF = object_schema({**CONTROL["properties"],
+    "business_date": {"anyOf": [string(80), {"type": "null"}]}, "screen_view_ref": TAB_ID,
+}, ("tab_id", "base_url", "screen_id", "context", "business_date", "screen_view_ref"))
 REFERENCE_DEFAULTS = {"name": "", "view": "", "container": "", "label": "", "role": ""}
 ROW_TARGET = object_schema({"grid_ref": CONTROL, "key": KEY, "row_index": integer(0, 100000), "row_id": TAB_ID},
                            ("grid_ref",))
 RECORD = object_schema({
     "tab_id": TAB_ID, "base_url": BASE_URL, "screen_id": SCREEN_ID,
-    **BUSINESS_CONTEXT, "key": KEY, "draft_id": TAB_ID,
+    **BUSINESS_CONTEXT, "key": KEY, "draft_id": TAB_ID, "context_revision": integer(1, 2147483647),
 }, ("tab_id", "base_url", "screen_id", "tenant", "company", "branch", "key"))
 VALUE = {"anyOf": [string(4096, 0), {"type": "boolean"}, {"type": "number"}, {"type": "null"}]}
 FILTER_OPERATORS = {
@@ -116,6 +120,15 @@ TOOLS = {
         tool("get_site_info", "Read the Acumatica application build and database version for a tab.",
              {"tab_id": TAB_ID, "refresh": {"type": "boolean", "default": False},
               "source": {**string(5), "enum": ["auto", "about"]}, **BUDGET}, ("tab_id",)),
+        tool("inspect_shell", "Read the current Business Date and organization context in the Acumatica header. Choose business_date to resolve an ambiguous locale display using the calendar, organization for the company and branch tree, settings for Settings entries, or link for the same-site screen link. Use ref for shell changes.",
+             {"tab_id": TAB_ID, "target": {**string(13), "enum": ["context", "business_date", "organization", "settings", "link"],
+              "default": "context"}, **BUDGET}, ("tab_id",), read_only=False),
+        tool("set_business_date", "Change Business Date through the Acumatica header calendar. Use the current inspect_shell ref and an ISO date (YYYY-MM-DD). Screen parameters can reset. Inspect the tab again for fresh references.",
+             {"tab_id": TAB_ID, "shell_ref": SHELL_REF, "date": {**string(10, 10), "pattern": r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"}},
+             ("tab_id", "shell_ref", "date"), read_only=False),
+        tool("select_organization", "Switch the current company and branch using exact rendered names or codes from inspect_shell(target=organization). Specify a branch for a company with separate branches. Use the current shell ref and inspect the tab again after switching.",
+             {"tab_id": TAB_ID, "shell_ref": SHELL_REF, "company": string(256), "branch": string(256)},
+             ("tab_id", "shell_ref", "company"), read_only=False),
         tool("sign_in_demo", "Sign in to the verified site and tenant on a test stand. Use a backend-local training profile or supply username, password and the expected base URL together. The password is typed into the verified login form only and is never returned or logged.",
              {"tab_id": TAB_ID, "profile": string(64), "tenant": string(256), "username": string(256),
               "password": string(4096), "expected_base_url": BASE_URL}, ("tab_id",), read_only=False),
