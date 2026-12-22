@@ -2,7 +2,7 @@
 
 `acumatica-site-mcp` (facade in `web-mcp/`, local backend in `web-proxy/`, base skill `acumatica-site`) works in a live Acumatica site through the user's Chrome. It is a supporting capability, not a workflow mode.
 
-- It never starts automatically. The user starts the backend with `web-proxy/Start.ps1`. Do not start the backend or Chrome, and do not call the site tools without an explicit request or an accepted offer.
+- The user always starts the backend with `web-proxy/Start.ps1`. After an explicit request or an accepted offer for live site work, reuse an existing tab or call `open_site` with the intended URL. The MCP starts its managed Chrome if needed and opens the site without separate startup approval.
 - An explicit request for live site work is already a yes. If the backend is stopped, ask the user to run `web-proxy/Start.ps1` from the backend's owning installation. After an interrupted write with an unknown outcome, read the original record and operation status before deciding whether to retry.
 - When the specialized tool and applicable MCP fallbacks are exhausted, stop and ask the user for the specific manual step. If a write may already have reached the server, ask the user to check its effect first. Resume with fresh evidence after the user responds.
 - Before a long live scenario, check the installed toolkit's limits and verify the scenario prerequisites. Get user authorization for any site configuration change.

@@ -16,7 +16,7 @@ The sections below record the original delivery plan and pilot history.
 
 - The toolkit extends the workspaces. It follows the same two-level architecture as `db-mcp` and `db-proxy`: a stdio MCP facade plus a local backend, each in its own top-level folder, `web-mcp/` and `web-proxy/`. The analogy is architectural only. `db-*` is PowerShell and this toolkit is Python (standard library only). No code, script, or config format is shared or reused.
 - The base skill joins the base skill set and is reachable from the router (`CLAUDE.md` for Claude Code, `AGENTS.md` for Codex).
-- **The interactive part never starts automatically.** No hook, startup script, check script, or agent step opens Chrome or the backend by itself. The user starts the backend, and the agent works in the site only after an explicit request or after the user accepts an offer.
+- **Live site work is opt-in.** The user starts the backend. After an explicit request or an accepted offer, the agent can use `open_site` to open the site and let the MCP start managed Chrome if needed. Hooks and delivery checks do not start either process.
 - Workspaces stay read-only by default and self-contained. The toolkit adds no dependency on `codex-web` at runtime.
 - Both workspaces get the same tools, schemas, and result semantics (project contract). Only the registration files differ.
 
@@ -74,7 +74,7 @@ Notes:
 
 The install script merges the entry (JSON merge or a TOML block between markers). It leaves the existing servers alone.
 
-### Enablement: registered and enabled, never started by the agent
+### Enablement and startup
 
 Decision: the server is **registered and enabled from the start**. "Never automatic" is enforced one level lower, where the interactive part actually begins:
 
@@ -125,7 +125,7 @@ The offer rule (goes into `acumatica-site/references/offering.md`):
 3. Wait for an explicit yes. A generic request such as "analyze AC-XXXXX" is not a yes.
 4. After a yes, work through `acumatica-site`. For analysis (an SR or a bug) make the tab read-only with `set_tab_mode` first. Edit only when the task is testing and the user agreed.
 5. Report what was observed, with the evidence trail (`get_evidence`), and record it in session notes.
-6. If the tools are missing, the backend is down, or the policy forbids the step, say so and continue with the other evidence. Do not start the backend or Chrome.
+6. If the tools are missing, the backend is down, or the policy forbids the step, say so and continue with the other evidence. The user starts the backend.
 
 The skill's behavior checks (`references/checks.md`) get two new cases: the agent does not call site tools during plain SR analysis, and the agent offers instead of starting.
 
@@ -133,7 +133,7 @@ The skill's behavior checks (`references/checks.md`) get two new cases: the agen
 
 | Risk | Control |
 | --- | --- |
-| The facade starts Chrome at session start | It does not. Chrome starts only on `list_sites` or `open_site`. |
+| Managed Chrome startup | `open_site` starts managed Chrome if needed during requested or accepted live site work. `list_sites` only checks the connection and discovers tabs. |
 | The backend starts automatically | Only `web-proxy/Start.ps1` starts it, run by the user. No hook, no check script, no agent step calls it. |
 | The server is active in every session | It is registered and enabled but inert: no Chrome and no connection until a tool is called, and no backend until the user starts it. |
 | The agent calls it on its own | Not on the permission allow list. The router and skill say "only on request or accepted offer". |
@@ -173,7 +173,7 @@ Run from `codex-web`. Use a clean workspace branch.
 ## 9. Decisions (settled)
 
 1. **Default policy in workspaces:** `full`, same as the toolkit.
-2. **Enablement:** registered and enabled from the start. The agent never starts the backend or Chrome; the user starts the backend with `web-proxy/Start.ps1`.
+2. **Enablement:** registered and enabled from the start. The user starts the backend with `web-proxy/Start.ps1`. The agent can use `open_site` to start managed Chrome during requested or accepted live site work.
 3. **Delivery model:** a vendored copy, committed in the repository of each workspace. No submodule.
 4. **Skill name:** `acumatica-site` is kept.
 5. **Port and account:** `8766`, the engineer's own Windows account.
